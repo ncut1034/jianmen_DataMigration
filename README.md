@@ -80,6 +80,8 @@ sudo python3 migrate.py inspect
 
 脚本优先识别旧版 `ry/` 下正在运行的若依 JAR。若依未运行时，可识别目录中唯一的 `ruoyi-admin*.jar`。有多个候选或使用其他路径时，在预检和迁移命令中传入 `--ruoyi-jar /实际路径/应用.jar`。重试和回滚会读取状态记录中的已选路径。
 
+`warnings` 会列出旧容器实际运行的镜像与本机同名标签的差异。脚本为原镜像建立 `jianmen-migration-source:*` 本地保留标签，读取旧数据的临时容器和回滚均按原镜像 ID 工作。回滚优先复用原容器，缺少容器时按该 ID 重建。由 `ry-mysql.service` 托管的 MySQL 由 systemd 启动，其原 Compose 镜像标签需要指向迁移前的 ID。若标签已变化，按脚本给出的命令恢复后再继续。
+
 ```json
 {
   "1024": "u001234_1024"

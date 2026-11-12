@@ -22,10 +22,12 @@ import urllib.parse
 import warnings
 
 from migration_preflight import (
-    ACCOUNT_MAPPING_REVIEW, BRIDGE_IMAGES, LICENSE_STATUS_ROUTE, LOCALHOST, SYSTEMD_UNITS,
+    ACCOUNT_MAPPING_REVIEW, BRIDGE_IMAGES, LICENSE_STATUS_ROUTE, LOCALHOST, SOURCE_COMPOSE_FILES,
+    SYSTEMD_UNITS,
     PreflightError, assert_local_docker, compose_config, db_name, deployment_state, docker_rows,
     endpoint, gateway_endpoint, image_inventory, inspect, path_checks, read_initialized_target,
-    resolve_ruoyi_jar, run, ruoyi_processes, unit_state, user_limit_error, validate_stage_template,
+    resolve_ruoyi_jar, run, ruoyi_processes, source_compose_file, unit_state, user_limit_error,
+    validate_stage_template,
 )
 
 
@@ -489,6 +491,8 @@ class Migration:
         blockers = [item for item in report["needs_review"] if item != ACCOUNT_MAPPING_REVIEW]
         if blockers:
             fail("预检需要处理：" + "；".join(blockers))
+        for warning in report["warnings"]:
+            print(warning, flush=True)
         old = report["source_containers"]
         units = report["source_units"]
         if any(details["UnitFileState"] not in ("enabled", "enabled-runtime", "disabled", "")
@@ -648,7 +652,7 @@ class Migration:
         names = {row["container"] for group in self.state["source"].values()
                  for row in group.values()}
         rows = docker_rows()
-        if any((row[0] in names or row[4] in source_files_expected)
+        if any((row[0] in names or source_compose_file(row[4]) in source_files_expected)
                and row[1] not in ("exited", "created", "dead") for row in rows):
             fail("旧版容器仍可能写入源数据，当前操作已停止。")
         active = [row[0] for row in rows if row[1] not in ("exited", "created", "dead")]
@@ -712,6 +716,72 @@ class Migration:
         if image_inventory(self.state["image_ids"]) != self.state["image_ids"]:
             fail("预检记录的镜像标签已变化，请核实镜像后重新开立迁移。")
 
+    def source_image_ids(self):
+        result = {}
+        for group, relative in SOURCE_COMPOSE_FILES.items():
+            running = {name: row for name, row in self.state["source"][group].items()
+                       if row["state"] == "running"}
+            # Older state files only recorded the image IDs indexed by the Compose tags.
+            configs = (compose_config(self.legacy / relative)["services"]
+                       if any("image_id" not in row for row in running.values()) else {})
+            images = {}
+            for name, row in running.items():
+                image = row.get("image_id")
+                if image is None:
+                    image = self.state["image_ids"].get(configs[name]["image"])
+                if not image or not re.fullmatch(r"sha256:[a-f0-9]{64}", image):
+                    fail(f"无法从状态记录确认旧版 {group}/{name} 的原镜像。")
+                images[name] = image
+            result[group] = images
+        return result
+
+    def pin_source_images(self, source_images):
+        ids = sorted({image for group in source_images.values() for image in group.values()})
+        pins = {f"jianmen-migration-source:{image.split(':', 1)[1]}": image for image in ids}
+        for tag, current in image_inventory(pins).items():
+            image = pins[tag]
+            if current == image:
+                continue
+            if current:
+                fail(f"旧版镜像保留标签 {tag} 指向了其他镜像。")
+            run(["docker", "image", "tag", image, tag], f"保留旧版镜像 {image}")
+
+    def verify_source_images(self, source_images, *, require_running=False):
+        for group, images in source_images.items():
+            if not images:
+                continue
+            path = str(self.legacy / SOURCE_COMPOSE_FILES[group])
+            saved = self.state["source"][group]
+            project = saved[next(iter(images))]["project"]
+            current = {}
+            for name, state, namespace, service, config in docker_rows():
+                if namespace != project or service not in images:
+                    continue
+                if source_compose_file(config) != path or service in current:
+                    fail(f"无法唯一确认旧版 {group}/{service} 的容器归属。")
+                if require_running and state != "running":
+                    fail(f"旧版 {group}/{service} 未恢复运行。")
+                current[service] = name
+            if require_running and current.keys() != images.keys():
+                fail(f"部分旧版 {group} 容器未恢复。")
+            if current:
+                expected = {container: images[service] for service, container in current.items()}
+                containers = json.loads(run(["docker", "inspect", "--type", "container", *expected],
+                                            f"核对旧版 {group} 容器的原镜像"))
+                for container in containers:
+                    name = container["Name"].lstrip("/")
+                    if container["Image"] != expected[name]:
+                        fail(f"旧版容器 {name} 镜像与迁移前不一致，预期 {expected[name]}。")
+
+    def verify_managed_mysql_image(self, source_images):
+        if self.state["units"]["ry-mysql.service"]["ActiveState"] != "active":
+            return
+        configs = compose_config(self.legacy / SOURCE_COMPOSE_FILES["mysql"])["services"]
+        for service, image in source_images["mysql"].items():
+            reference = configs[service]["image"]
+            if image_inventory([reference])[reference] != image:
+                fail(f"systemd 托管的 {service} 需先恢复原镜像标签：docker tag {image} {reference}")
+
     def target_compose(self):
         return compose_config(self.target / "docker-compose.yml", self.target / ".env")
 
@@ -732,6 +802,8 @@ class Migration:
                 or (self.requested_host is not None and self.requested_host != self.preview_host)):
             fail(f"本次迁移的隔离验收地址固定为 http://{self.preview_host}:{self.port}。")
         self.validate_config()
+        source_images = self.source_image_ids()
+        self.pin_source_images(source_images)
         if self.state["phase"] == "candidate_ready":
             self.assert_source_stopped()
             stage = Stage(self.work / self.state["attempt"], self.port, host=self.preview_host)
@@ -742,6 +814,7 @@ class Migration:
             self.cutover(stage)
             return
         if self.state["phase"] == "stopping":
+            self.verify_source_images(source_images, require_running=False)
             self.stop_initialized_target()
             self.quiesce()
         self.ensure_backup()
@@ -821,12 +894,18 @@ class Migration:
             self.verify_legacy_dataset_files()
             print("该迁移已回滚，旧版知识库文件引用已检查。", flush=True)
             return
+        if capture_files(source_files(self.legacy)) != self.state["source_files"]:
+            fail("旧版部署配置有变动。请恢复配置后重试回滚。")
+        source_images = self.source_image_ids()
+        self.verify_source_images(source_images)
+        self.verify_managed_mysql_image(source_images)
         if self.state["phase"] != "rolling_back":
             confirm("回滚", "将停止本次迁移的候选或新版，恢复旧服务的原运行状态及自启动设置。"
                     "新版切换后产生的数据随新版副本保留。", default_continue=False)
             self.update(phase="rolling_back")
         else:
             print("继续已确认的回滚。", flush=True)
+        self.pin_source_images(source_images)
         attempt = self.state["attempt"]
         if attempt:
             stage = Stage(self.work / attempt)
@@ -842,10 +921,7 @@ class Migration:
                 os.chmod(temporary_env, 0o600)
                 temporary_env.replace(self.target / ".env")
                 sync_dir(self.target)
-        if capture_files(source_files(self.legacy)) != self.state["source_files"]:
-            fail("旧版部署配置有变动。请恢复配置后重试回滚。")
-        for group, relative in (("fastgpt", "docker-compose.yml"),
-                                ("mysql", "ry/docker-compose-mysql.yml")):
+        for group, relative in SOURCE_COMPOSE_FILES.items():
             services = self.state["source"][group]
             wanted = [service for service, row in services.items() if row["state"] == "running"]
             managed = (group == "mysql" and
@@ -853,8 +929,11 @@ class Migration:
             if wanted and not managed:
                 project = services[wanted[0]]["project"]
                 path = self.legacy / relative
-                run(source_compose_args(path, project) + ["up", "-d", "--no-deps", "--pull", "never",
-                                                          *wanted],
+                override = self.work / f"source-{group}-images.json"
+                save_json(override, {"services": {name: {"image": source_images[group][name]}
+                                                  for name in wanted}})
+                run(source_compose_args(path, project) + ["-f", str(override), "up", "-d",
+                    "--no-deps", "--no-recreate", "--no-build", "--pull", "never", *wanted],
                     f"恢复旧版 {group} 容器", cwd=path.parent, timeout=900)
         for unit in SYSTEMD_UNITS:
             details = self.state["units"][unit]
@@ -867,7 +946,12 @@ class Migration:
             ):
                 run(["systemctl", "disable", unit], f"恢复 {unit} 的禁用状态")
             if details["ActiveState"] == "active":
+                if unit == "ry-mysql.service":
+                    self.verify_managed_mysql_image(source_images)
+                else:
+                    self.verify_source_images(source_images, require_running=True)
                 run(["systemctl", "start", unit], f"启动旧服务 {unit}", timeout=240)
+        self.verify_source_images(source_images, require_running=True)
         self.restore_manual_ruoyi()
         if self.state["units"]["jianmen-admin.service"]["ActiveState"] == "active":
             capture_manual_ruoyi(self.legacy, self.ruoyi_jar,
@@ -880,11 +964,6 @@ class Migration:
                 if spec == "on-failure" and policy["MaximumRetryCount"]:
                     spec += ":" + str(policy["MaximumRetryCount"])
                 run(["docker", "update", "--restart=" + spec, name], f"恢复 {name} 自启策略")
-        running = {(row[2], row[3]) for row in rows if row[1] == "running"}
-        expected = {(row["project"], name) for group in self.state["source"].values()
-                    for name, row in group.items() if row["state"] == "running"}
-        if expected - running:
-            fail("部分旧版容器未恢复运行，请检查后重试 rollback。")
         self.verify_legacy_dataset_files()
         self.update(phase="rolled_back")
         print("旧版已恢复。原冷备及候选数据已保留。", flush=True)
@@ -897,7 +976,8 @@ class Migration:
         compose_file = self.legacy / "docker-compose.yml"
         container = mongo["container"]
         expected = [container, "running", mongo["project"], "mongo", str(compose_file)]
-        if expected not in docker_rows():
+        if not any(row[:4] == expected[:4] and source_compose_file(row[4]) == expected[4]
+                   for row in docker_rows()):
             fail("无法确认正在运行的旧版 MongoDB，未检查知识库文件。")
         app = compose_config(compose_file)["services"]["fastgpt"]
         database = db_name(app["environment"]["MONGODB_URI"])
@@ -1086,6 +1166,7 @@ def create_stage(migration, path, *, from_backup=True):
     roots = {"mysql": legacy / "ry/data"}
     roots.update({name: legacy / "data" for name in ("mongo", "pg", "aiproxy_pg", "fastgpt-minio")})
     originals = dict(old["services"], mysql=mysql)
+    source_images = migration.source_image_ids()
     new["networks"]["source"] = {"name": path.name + "_source", "internal": True}
     for name, root in roots.items():
         original = originals[name]
@@ -1098,9 +1179,10 @@ def create_stage(migration, path, *, from_backup=True):
         source_group = "mysql" if name == "mysql" else "fastgpt"
         clone = path / "source" / source_group / relative
         clone.mkdir(parents=True, exist_ok=True)
-        service = {k: original[k] for k in ("image", "environment", "command", "entrypoint")
+        service = {k: original[k] for k in ("environment", "command", "entrypoint")
                    if original.get(k) is not None}
         service.update({
+            "image": source_images[source_group][name],
             "volumes": [{"type": "bind", "source": str(clone), "target": mount["target"]}],
             "networks": {"source": {"aliases": sorted({name, original.get("container_name", name)})}},
             "restart": "no",

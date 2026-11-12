@@ -31,6 +31,7 @@ SOURCE_STORAGE = {
     "redis": "/data",
     "fastgpt-minio": "/data",
 }
+SOURCE_COMPOSE_FILES = {"fastgpt": "docker-compose.yml", "mysql": "ry/docker-compose-mysql.yml"}
 TARGET_SERVICES = {
     "glowlink-app", "glowlink-mongo", "glowlink-vector", "glowlink-aiproxy",
     "glowlink-aiproxy-pg", "glowlink-redis", "glowlink-minio", "glowlink-gateway",
@@ -181,16 +182,21 @@ def docker_rows():
     return [line.split("\t") for line in rows.splitlines()]
 
 
+def source_compose_file(config):
+    base, separator, override = config.partition(",")
+    if separator and not re.fullmatch(r".+/source-(?:fastgpt|mysql)-images\.json", override):
+        return config
+    return base
+
+
 def deployment_state(rows, legacy, target, target_project):
     source_services = {"fastgpt": {}, "mysql": {}}
-    known_files = {
-        str(legacy / "docker-compose.yml"): "fastgpt",
-        str(legacy / "ry/docker-compose-mysql.yml"): "mysql",
-    }
+    known_files = {str(legacy / relative): group for group, relative in SOURCE_COMPOSE_FILES.items()}
     target_containers = []
     for name, state, project, service, config in rows:
-        if config in known_files:
-            group = source_services[known_files[config]]
+        source_file = source_compose_file(config)
+        if source_file in known_files:
+            group = source_services[known_files[source_file]]
             if service in group or (group and next(iter(group.values()))["project"] != project):
                 raise PreflightError(f"发现多个旧版 Compose 实例：{config}。请保留待迁移实例。")
             group[service] = {
@@ -203,22 +209,27 @@ def deployment_state(rows, legacy, target, target_project):
 
 
 def audit_source_mounts(sources, mounts, images):
-    by_container = {entry["container"]: service for group in sources.values()
-                    for service, entry in group.items()
-                    if service in mounts and entry["state"] == "running"}
+    by_container = {entry["container"]: (service, entry) for group in sources.values()
+                    for service, entry in group.items() if entry["state"] == "running"}
     if not by_container:
-        return []
-    running = json.loads(run(["docker", "inspect", *by_container], "核对旧版实际数据挂载"))
+        return [], []
+    running = json.loads(run(["docker", "inspect", "--type", "container", *by_container],
+                             "核对旧版镜像与实际数据挂载"))
     mismatches = []
+    warnings = []
     for info in running:
-        service = by_container[info["Name"].lstrip("/")]
-        expected_target = "/var/lib/mysql" if service == "mysql" else SOURCE_STORAGE[service]
-        actual = [item for item in info["Mounts"] if item["Destination"] == expected_target]
-        if len(actual) != 1 or Path(actual[0]["Source"]).resolve() != Path(mounts[service]):
-            mismatches.append(f"旧版 {service} 运行容器的数据挂载与 Compose 不一致。")
-        if images.get(info["Config"]["Image"]) != info["Image"]:
-            mismatches.append(f"旧版 {service} 运行容器的镜像与本机标签不一致。")
-    return mismatches
+        service, entry = by_container[info["Name"].lstrip("/")]
+        entry.update(image_id=info["Image"], image_ref=info["Config"]["Image"])
+        if service in mounts:
+            destination = "/var/lib/mysql" if service == "mysql" else SOURCE_STORAGE[service]
+            actual = [item for item in info["Mounts"] if item["Destination"] == destination]
+            if len(actual) != 1 or Path(actual[0]["Source"]).resolve() != Path(mounts[service]):
+                mismatches.append(f"旧版 {service} 运行容器的数据挂载与 Compose 不一致。")
+        tagged = images.get(entry["image_ref"])
+        if entry["image_ref"] != entry["image_id"] and tagged != entry["image_id"]:
+            warnings.append(f"旧版 {service} 使用镜像 {entry['image_id']}，"
+                            f"{entry['image_ref']} 当前指向 {tagged or '无标签'}。迁移将固定运行镜像。")
+    return mismatches, warnings
 
 
 def mysql_aggregate(container, database):
@@ -588,9 +599,19 @@ def inspect(legacy, target, *, query_data=True, ruoyi_jar=None):
     mongo_database = mongo_uri.rsplit("/", 1)[-1].split("?", 1)[0]
     if not re.fullmatch(r"[A-Za-z0-9_-]+", mongo_database):
         raise PreflightError("无法从旧版 MONGODB_URI 安全确定业务数据库名。")
-    images = image_inventory({s["image"] for s in [*old.values(), mysql, *new.values()]} |
-                             set(BRIDGE_IMAGES + BRIDGE_DEPENDENCIES))
-    blockers = audit_source_mounts(source_services, mounts, images)
+    units = {unit: unit_state(unit) for unit in SYSTEMD_UNITS}
+    image_names = {s["image"] for s in new.values()} | set(BRIDGE_IMAGES + BRIDGE_DEPENDENCIES)
+    old_names = {s["image"] for s in [*old.values(), *mysql_stack.values()]}
+    images = image_inventory(image_names | old_names)
+    blockers, warnings = audit_source_mounts(source_services, mounts, images)
+    for group, services in (("fastgpt", old), ("mysql", mysql_stack)):
+        image_names.update(config["image"] for name, config in services.items()
+                           if source_services[group].get(name, {}).get("state") != "running")
+    if units["ry-mysql.service"]["ActiveState"] == "active" and mysql_container.get("image_id"):
+        if images.get(mysql["image"]) != mysql_container["image_id"]:
+            blockers.append(f"systemd 托管的 MySQL 需先恢复原镜像标签："
+                            f"docker tag {mysql_container['image_id']} {mysql['image']}")
+    images = {name: image_id for name, image_id in images.items() if name in image_names}
     target_data = target / "data"
     target_has_data = target_data.exists() or target_data.is_symlink()
     target_initialized = False
@@ -604,7 +625,9 @@ def inspect(legacy, target, *, query_data=True, ruoyi_jar=None):
     missing = [image for image, image_id in images.items() if not image_id]
     if missing:
         blockers.append("缺少本机镜像：" + "、".join(missing))
-    incompatible = incompatible_images(images)
+    running_images = {entry["image_id"]: entry["image_id"] for group in source_services.values()
+                      for entry in group.values() if "image_id" in entry}
+    incompatible = incompatible_images({**images, **running_images})
     if incompatible:
         blockers.append("镜像平台与本机 Docker 不符：" + "、".join(incompatible))
     if not shutil.which("rsync"):
@@ -644,7 +667,7 @@ def inspect(legacy, target, *, query_data=True, ruoyi_jar=None):
     return {
         "legacy": str(legacy), "target": str(target), "target_project": target_project,
         "ruoyi_jar": str(ruoyi_jar),
-        "source_units": {unit: unit_state(unit) for unit in SYSTEMD_UNITS},
+        "source_units": units,
         "source_containers": source_services, "source_bind_mounts": mounts,
         "target_data_exists": target_has_data, "target_initialized": target_initialized,
         "target_max_users": max_users,
@@ -654,6 +677,6 @@ def inspect(legacy, target, *, query_data=True, ruoyi_jar=None):
                             "target": shutil.disk_usage(target).free},
         "image_ids": images,
         "ruoyi_counts": users, "fastgpt_counts": resources, "needs_review": blockers,
-        "operator_confirmations": confirmations,
+        "operator_confirmations": confirmations, "warnings": warnings,
     }
 
