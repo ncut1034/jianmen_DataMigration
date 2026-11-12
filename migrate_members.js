@@ -13,6 +13,22 @@
             !candidate.team_members.findOne({teamId: teamId, userId: rootId, role: 'owner'})) {
             throw new Error('Root team ownership verification failed');
         }
+        const verifyCounts = () => {
+            if (candidate.users.countDocuments({}) !== plan.users.length + 1 ||
+                candidate.team_members.countDocuments({teamId: teamId}) !== plan.users.length + 1 ||
+                candidate.team_orgs.countDocuments({teamId: teamId}) !== plan.departments.length + 1 ||
+                candidate.team_org_members.countDocuments({teamId: teamId}) !== plan.users.length) {
+                throw new Error('Account or organization count verification failed');
+            }
+        };
+        const receipt = candidate.jianmen_migration_receipts.findOne({_id: plan.receipt._id});
+        if (receipt) {
+            if (receipt.signature !== plan.receipt.signature) throw new Error('Account plan changed');
+            verifyCounts();
+            session.commitTransaction();
+            print('MIGRATION_MEMBERS_OK');
+            return;
+        }
         if (candidate.users.countDocuments({}) !== 1) {
             throw new Error('Expected a clean account import candidate');
         }
@@ -64,12 +80,8 @@
             candidate.team_members.insertMany(members);
             candidate.team_org_members.insertMany(assignments);
         }
-        if (candidate.users.countDocuments({}) !== plan.users.length + 1 ||
-            candidate.team_members.countDocuments({teamId: teamId}) !== plan.users.length + 1 ||
-            candidate.team_orgs.countDocuments({teamId: teamId}) !== plan.departments.length + 1 ||
-            candidate.team_org_members.countDocuments({teamId: teamId}) !== plan.users.length) {
-            throw new Error('Account or organization count verification failed');
-        }
+        verifyCounts();
+        candidate.jianmen_migration_receipts.insertOne(plan.receipt);
         session.commitTransaction();
         print('MIGRATION_MEMBERS_OK');
     } catch (error) {

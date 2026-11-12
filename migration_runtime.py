@@ -486,7 +486,7 @@ class Migration:
             if self.state is not None:
                 path_checks(self.legacy, self.target, self.ruoyi_jar)
                 if self.model_aliases is not None and self.model_aliases != self.state.get("model_aliases", {}):
-                    if self.state["phase"] not in ("stopping", "frozen") or self.state["cutover_started"]:
+                    if self.state["phase"] not in ("stopping", "frozen", "validation_pending") or self.state["cutover_started"]:
                         fail("本次候选已完成验证或已切换，模型映射不能再修改。")
                     self.update(model_aliases=self.model_aliases)
             self.migrate()
@@ -810,13 +810,12 @@ class Migration:
         self.validate_config()
         source_images = self.source_image_ids()
         self.pin_source_images(source_images)
-        if self.state["phase"] == "candidate_ready":
+        if self.state["phase"] in ("validation_pending", "accounts_pending", "candidate_ready"):
             self.assert_source_stopped()
-            stage = Stage(self.work / self.state["attempt"], self.port, host=self.preview_host)
-            print("继续验收已有候选数据和账号表。", flush=True)
-            stage.up("glowlink-gateway", "glowlink-aiproxy", dependencies=True)
-            wait_http(self.port, LICENSE_STATUS_ROUTE, 600, host=stage.host)
-            stage.check_activation("4.16.2")
+            stage = self.resume_stage()
+            if self.state["phase"] != "candidate_ready":
+                print("使用已有的 4.16 候选继续校验和导入。", flush=True)
+                stage.finish(self, initial_password)
             self.cutover(stage)
             return
         if self.state["phase"] == "stopping":
@@ -840,6 +839,31 @@ class Migration:
         stage = create_stage(self, self.work / attempt)
         stage.prepare(self, initial_password)
         self.cutover(stage)
+
+    def resume_stage(self):
+        if capture_files(source_files(self.legacy)) != self.state["source_files"]:
+            fail("旧版部署配置已变化，无法安全续跑。")
+        attempt = self.state["attempt"]
+        if not isinstance(attempt, str) or not re.fullmatch(r"jm-[a-f0-9]{12}", attempt):
+            fail("无法确认候选目录，请检查迁移状态。")
+        path = self.work / attempt
+        checkpoint = self.state.get("candidate_checkpoint")
+        if checkpoint:
+            if checkpoint != candidate_checkpoint(path):
+                fail("候选配置、校验基线或数据挂载目录已变化，无法安全续跑。")
+        elif self.state["phase"] != "candidate_ready":
+            fail("缺少候选检查点，无法安全续跑。")
+        if any(row[4] != str(path / "compose.json") for row in docker_rows() if row[2] == attempt):
+            fail("候选项目名被其他 Compose 配置占用。")
+        old = compose_config(self.legacy / "docker-compose.yml")
+        mysql = compose_config(self.legacy / "ry/docker-compose-mysql.yml")["services"]["mysql"]
+        environment = self.target_compose()["services"]["glowlink-app"]["environment"]
+        stage = Stage(path, self.port, stage_config(old, mysql, environment), host=self.preview_host)
+        if self.state["phase"] != "candidate_ready":
+            stage.up("source-mongo", "source-pg", "source-aiproxy-pg",
+                     "source-fastgpt-minio", "source-mysql")
+        stage.start_validation_gateway()
+        return stage
 
     def cutover(self, stage):
         print(f"隔离验收地址：http://{self.preview_host}:{self.port}", flush=True)
@@ -1120,6 +1144,20 @@ def configure_preview_urls(env, host, port):
         env["MINIO_BROWSER_REDIRECT_URL"] = public + "/minio-console/"
 
 
+def candidate_checkpoint(path):
+    files = [path / name for name in ("compose.json", "legacy-config.json", "source-resources.json")]
+    hashes = capture_files(files)
+    if len(hashes) != len(files):
+        fail("候选缺少 Compose、旧版配置或校验基线。")
+    roots = (path / "data", path / "source")
+    mounts = {Path(mount["source"]) for service in load_json(files[0])["services"].values()
+              for mount in service.get("volumes", []) if mount.get("type") == "bind"
+              and any(root in Path(mount["source"]).parents or root == Path(mount["source"])
+                      for root in roots)}
+    return {"files": hashes, "directories": {str(item): directory_identity(item)
+                                            for item in mounts | set(roots)}}
+
+
 def create_stage(migration, path, *, from_backup=True):
     """Build a standalone Compose with isolated networks and candidate-only write mounts."""
     check_preview_ports(migration.port, migration.preview_host)
@@ -1251,7 +1289,12 @@ def create_stage(migration, path, *, from_backup=True):
     source_minio["MC_HOST_candidate"] = compose_value(minio_url(
         "glowlink-minio", target_minio["MINIO_ROOT_USER"], target_minio["MINIO_ROOT_PASSWORD"]))
     save_json(path / "compose.json", new)
-    return Stage(path, migration.port, {
+    return Stage(path, migration.port, stage_config(old, mysql, prod_env))
+
+
+def stage_config(old, mysql, prod_env):
+    legacy_app = old["services"]["fastgpt"]["environment"]
+    return {
         "old_mongo": db_name(legacy_app["MONGODB_URI"]),
         "new_mongo": db_name(prod_env["MONGODB_URI"]),
         "mysql": mysql.get("environment", {}).get("MYSQL_DATABASE", "ry") or "ry",
@@ -1264,7 +1307,7 @@ def create_stage(migration, path, *, from_backup=True):
         "private_bucket": runtime_value(prod_env["STORAGE_PRIVATE_BUCKET"]),
         "plugin_bucket": old["services"].get("fastgpt-plugin", {}).get("environment", {}).get(
             "MINIO_BUCKET"),
-    })
+    }
 
 
 class Stage:
@@ -1507,9 +1550,6 @@ print(JSON.stringify(totals));
                 "source-mysql", "glowlink-mongo", "glowlink-vector", "glowlink-aiproxy-pg",
                 "glowlink-minio", "glowlink-redis")
         self.restore_stores()
-        self.wait("源 MySQL 副本", lambda: self.exec(
-            "source-mysql", "sh", "-ec", MYSQL_CLI, "mysql", self.config["mysql"],
-            stdin="SELECT 1;").strip() == "1")
         baseline = self.resource_state("source-mongo", self.config["old_mongo"])
         if baseline["customSystemTools"]:
             fail("旧版含自定义系统工具，需要先制定独立的工具迁移方案。")
@@ -1521,23 +1561,52 @@ print(JSON.stringify(totals));
                 fail(f"旧版存在无法安全回滚的知识库文件引用，请检查报告 {report}。")
             confirm("继续", f"冷备中有 {len(rollback_plan['changes'])} 个知识库文件已指向 MinIO。"
                     f"回滚时须确认恢复旧版可读的 GridFS 引用。预检报告：{report}。")
-        accounts, orgs = self.plan_accounts(migration.state["account_overrides"],
-                                             migration.state["account_auto_suffix"])
         save_json(self.path / "source-resources.json", baseline)
-        print(f"候选已导入数据库和对象。计划迁移 {len(accounts)} 个用户、{len(orgs)} 个部门。", flush=True)
+        print("候选已导入数据库和对象。", flush=True)
         self.restore_completed_dataset_migrations()
         self.upgrade_414()
         self.copy_activation(load_json(migration.target_activation))
         self.upgrade_415(baseline)
         self.rekey_secrets()
-        self.up("glowlink-gateway", "glowlink-aiproxy", dependencies=True)
         self.host = migration.preview_host
+        self.start_validation_gateway()
+        self.ensure_root_ownership(baseline)
+        self.upgrade_416(baseline)
+        migration.update(phase="validation_pending", candidate_checkpoint=candidate_checkpoint(self.path),
+                         applied_model_aliases=None)
+        self.finish(migration, initial_password)
+
+    def start_validation_gateway(self):
+        self.up("glowlink-gateway", "glowlink-aiproxy", dependencies=True)
         wait_http(self.port, LICENSE_STATUS_ROUTE, 600, host=self.host)
         self.check_activation("4.16.2")
-        self.ensure_root_ownership(baseline)
-        self.upgrade_416(baseline, migration.state.get("model_aliases", {}))
-        self.validate_resources(baseline)
-        self.install_accounts(accounts, orgs, baseline, initial_password)
+
+    def finish(self, migration, initial_password):
+        baseline = load_json(self.path / "source-resources.json")
+        if migration.state["phase"] == "validation_pending":
+            candidate = self.resource_state("glowlink-mongo", self.config["new_mongo"])
+            self.check_resource_identity(baseline, candidate)
+            aliases = migration.state.get("model_aliases", {})
+            applied = migration.state["applied_model_aliases"]
+            if applied != aliases:
+                catalog_ready = self.model_catalog_ready(baseline)
+                self.validate_vector_models(baseline, aliases, bind=True)
+                if applied is None and catalog_ready:
+                    result = self.dry_and_apply("4163/backfillModelReferences")
+                    self.report_model_backfill(result)
+                migration.update(applied_model_aliases=aliases)
+            self.validate_vector_models(baseline, aliases)
+            self.validate_resources(baseline)
+            migration.update(phase="accounts_pending")
+        self.wait("源 MySQL 副本", lambda: self.exec(
+            "source-mysql", "sh", "-ec", MYSQL_CLI, "mysql", self.config["mysql"],
+            stdin="SELECT 1;").strip() == "1")
+        accounts, orgs = self.plan_accounts(migration.state["account_overrides"],
+                                           migration.state["account_auto_suffix"])
+        if accounts and initial_password is None:
+            print("如账号已在上次提交，请输入上次使用的初始密码以验证登录。", flush=True)
+            initial_password = read_initial_password()
+        self.install_accounts(accounts, orgs, baseline, initial_password or DEFAULT_INITIAL_PASSWORD)
         migration.update(phase="candidate_ready")
 
     def ensure_root_ownership(self, baseline):
@@ -1634,25 +1703,23 @@ print(JSON.stringify(db.resource_permissions.countDocuments(sharedFilter)));
         assert_upgrade_result(result, "initv4151")
         self.stop("bridge-415", "glowlink-plugin")
 
-    def upgrade_416(self, baseline, aliases):
-        print("执行 HTTP 工具、沙盒、工具 Schema 和模型引用迁移。", flush=True)
+    def upgrade_416(self, baseline):
+        print("执行 HTTP 工具、沙盒和工具 Schema 迁移。", flush=True)
         for route in ("4160/initHttpToolSchema", "4160/initUserSandbox",
                       "4161/initToolJsonSchemaStorage"):
             self.dry_and_apply(route)
         self.normalize_legacy_workflow_config()
+        if baseline["team_group_members"]:
+            self.dry_and_apply("4164/backfillGroupMemberTeamId")
+
+    def model_catalog_ready(self, baseline):
         database = self.config["new_mongo"]
         model_count = lambda: self.mongo(
             "glowlink-mongo", database, "print(db.ai_models.countDocuments({scope:'system'}));")
         run_backfill = baseline["legacyModels"] or baseline["apps"] or baseline["datasets"]
         if run_backfill:
             self.wait("新版系统模型初始化", model_count, 180)
-        if run_backfill or model_count():
-            self.validate_vector_models(baseline, aliases, bind=True)
-            result = self.dry_and_apply("4163/backfillModelReferences")
-            self.report_model_backfill(result)
-            self.validate_vector_models(baseline, aliases)
-        if baseline["team_group_members"]:
-            self.dry_and_apply("4164/backfillGroupMemberTeamId")
+        return bool(run_backfill or model_count())
 
     def report_model_backfill(self, result):
         if not isinstance(result, dict):
@@ -1795,14 +1862,17 @@ try {
             if applied["written"] != preview["documents"] or check(False, "verify")["documents"]:
                 fail("工作流设置迁移未全部完成。")
 
-    def validate_resources(self, before):
-        after = self.resource_state("glowlink-mongo", self.config["new_mongo"])
+    def check_resource_identity(self, before, after):
         for key in ("rootId", "memberId", "teamId", "appIds", "datasetIds",
                     "dataset_collections", "dataset_datas", "dataset_data_texts", "app_versions"):
             if after[key] != before[key]:
                 fail(f"资源验收不一致：{key}。请核对候选报告。")
         if after["gridfsRefs"]:
             fail("升级后仍有知识库记录引用 GridFS，拒绝切换。")
+
+    def validate_resources(self, before):
+        after = self.resource_state("glowlink-mongo", self.config["new_mongo"])
+        self.check_resource_identity(before, after)
         # A file row keeps its key and the MinIO private bucket changes independently.
         keys = self.mongo("glowlink-mongo", self.config["new_mongo"], """
 const fileRows = db.dataset_collections.find({type:'file'}, {fileId:1,_id:0}).toArray();
@@ -1918,22 +1988,32 @@ print(JSON.stringify({references:ids.size,images:images}));
         license_info = self.api(LICENSE_STATUS_ROUTE)
         if not license_info["status"]["isValid"]:
             fail("候选 Glowlink 授权无效，拒绝导入账号。")
+        attempt = json.dumps(self.path.name)
+        receipt = self.mongo("glowlink-mongo", self.config["new_mongo"],
+                             "print(JSON.stringify(db.jianmen_migration_receipts.findOne("
+                             f"{{_id:{attempt}}}, {{_id:1}})));")
         max_users = (license_info.get("license") or {}).get("maxUsers")
-        limit_error = user_limit_error(max_users, len(users) + license_info["usage"]["users"])
+        pending = 0 if receipt else len(users)
+        limit_error = user_limit_error(max_users, pending + license_info["usage"]["users"])
         if limit_error:
             fail(limit_error)
         root_login = self.login("root", self.config["new_root_password"])
         if str(root_login["user"]["team"]["teamId"]) != baseline["teamId"]:
             fail("新版 root 登录后的团队与源资源归属不一致。")
-        print(f"将导入 {len(users)} 个账号和 {len(orgs)} 个部门。旧资源由 root 管理，"
-              "有异常部门引用的账号放入“待分配”。", flush=True)
+        if receipt:
+            print("账号事务已提交，继续校验账号和登录。", flush=True)
+        else:
+            print(f"将导入 {len(users)} 个账号和 {len(orgs)} 个部门。旧资源由 root 管理，"
+                  "有异常部门引用的账号放入“待分配”。", flush=True)
         digest = sha(sha(initial_password))
         payload = {
             "teamId": baseline["teamId"], "rootId": baseline["rootId"],
-            "users": [dict({k: u[k] for k in ("username", "name", "org", "status", "legacy")},
-                           digest=digest) for u in users],
+            "users": [{k: u[k] for k in ("username", "name", "org", "status", "legacy")} for u in users],
             "departments": orgs,
         }
+        payload["receipt"] = {"_id": self.path.name, "signature": sha(json.dumps(payload, sort_keys=True))}
+        for user in payload["users"]:
+            user["digest"] = digest
         script = Path(__file__).with_name("migrate_members.js").read_text(encoding="utf-8")
         output = self.exec(
             "glowlink-mongo", "sh", "-ec", MONGO_SCRIPT_CLI,
