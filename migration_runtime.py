@@ -2,6 +2,7 @@
 
 import csv
 from collections import defaultdict
+import errno
 import fcntl
 import getpass
 import hashlib
@@ -14,6 +15,7 @@ import secrets
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import termios
 import time
@@ -22,7 +24,8 @@ import urllib.parse
 import warnings
 
 from migration_preflight import (
-    ACCOUNT_MAPPING_REVIEW, BRIDGE_IMAGES, LICENSE_STATUS_ROUTE, LOCALHOST, SOURCE_COMPOSE_FILES,
+    ACCOUNT_MAPPING_REVIEW, ACCOUNT_SUFFIX_CONFIRMATION, BRIDGE_IMAGES, LICENSE_STATUS_ROUTE,
+    LOCALHOST, SOURCE_COMPOSE_FILES,
     SYSTEMD_UNITS,
     PreflightError, assert_local_docker, compose_config, db_name, deployment_state, docker_rows,
     endpoint, gateway_endpoint, image_inventory, inspect, path_checks, read_initialized_target,
@@ -34,6 +37,8 @@ from migration_preflight import (
 EARLY_COMMUNITY = ("initv4132", "initv4141", "initv4143", "initv4144",
                    "initv4145", "initv41451", "initv4147")
 DEFAULT_PREVIEW_PORT = 18080
+DEFAULT_STATE_DIR = Path("/opt/jianmen-migration-state")
+GIB = 1024 ** 3
 DEFAULT_INITIAL_PASSWORD = "Jianmen2026"
 INITIAL_PASSWORD_SPECIALS = """!"#$%&'()*+,-./:;<=>?@[]^_`{|}~"""
 PG_CMD = 'export PGPASSWORD="$POSTGRES_PASSWORD"; '
@@ -411,6 +416,122 @@ def source_compose_args(path, project):
             "-p", project]
 
 
+def state_directory_parent(legacy, target, work):
+    if any(base == work or base in work.parents or work in base.parents for base in (legacy, target)):
+        fail("迁移状态目录必须独立于新旧部署目录。请指定同文件系统的独立目录。")
+    parent = next(path for path in (work, *work.parents) if path.exists() or path.is_symlink())
+    if not parent.is_dir() or not os.access(parent, os.W_OK | os.X_OK):
+        fail(f"迁移状态目录或其最近父目录不可写：{parent}。")
+    if parent == work:
+        info = work.stat()
+        if info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o700:
+            fail(f"迁移状态目录必须属于 root 且权限为 0700：{work}。")
+    return parent
+
+
+def read_account_map(path):
+    if path is None:
+        return {}
+    def unique_ids(pairs):
+        result = {}
+        for user_id, username in pairs:
+            if user_id in result:
+                fail(f"账号映射文件重复指定旧用户 ID {user_id}。")
+            result[user_id] = username
+        return result
+
+    try:
+        overrides = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_ids)
+    except (OSError, ValueError):
+        fail(f"无法读取账号映射 JSON：{path}。")
+    if not isinstance(overrides, dict) or not all(isinstance(value, str) for value in overrides.values()):
+        fail("账号映射文件必须是旧用户 ID 到新账号字符串的 JSON 对象。")
+    return overrides
+
+
+def inspect_migration(legacy, target, *, work=DEFAULT_STATE_DIR, port=DEFAULT_PREVIEW_PORT,
+                      host=LOCALHOST, query_data=True, ruoyi_jar=None, account_overrides=None):
+    report = inspect(legacy, target, query_data=query_data, ruoyi_jar=ruoyi_jar)
+    blockers = report["needs_review"]
+    state = report["state_directory"] = {"path": str(work), "exists": work.is_dir()}
+    if state["exists"]:
+        info = work.stat()
+        state.update(owner_uid=info.st_uid, mode=f"{stat.S_IMODE(info.st_mode):04o}")
+    source_bytes = sum(report["source_data_allocated_bytes"].values())
+    required = source_bytes * 4 + GIB
+    disk = report["migration_disk"] = {"required_bytes": required, "source_bytes": source_bytes}
+    try:
+        parent = state_directory_parent(legacy, target, work)
+    except PreflightError as exc:
+        blockers.append(str(exc))
+    else:
+        target_data = target / "data"
+        target_disk = target_data if target_data.is_dir() else target
+        device = parent.stat().st_dev
+        same_filesystem = device == target.stat().st_dev == target_disk.stat().st_dev
+        state.update(existing_directory=str(parent), device=device, target_device=target_disk.stat().st_dev,
+                     same_filesystem=same_filesystem)
+        if not same_filesystem:
+            blockers.append(f"状态目录 {work} 必须与新版部署及 data 位于同一文件系统。")
+        if (work / "target-data.before").exists() or (work / "target-data.before").is_symlink():
+            blockers.append("状态目录已保存新版初始数据。新迁移请使用新的状态目录。")
+        ledger = work / "state.json"
+        if ledger.is_file():
+            try:
+                saved = load_json(ledger)
+                state["phase"] = saved["phase"]
+                if (saved["legacy"], saved["target"]) != (str(legacy), str(target)):
+                    blockers.append("状态目录属于另一组部署路径。")
+                elif saved["phase"] in ("accepted", "rolled_back"):
+                    blockers.append("此状态目录已验收或回滚。新迁移请使用新的状态目录。")
+            except (OSError, ValueError, TypeError, KeyError):
+                blockers.append(f"无法读取迁移状态：{ledger}。")
+        available = shutil.disk_usage(parent).free
+        disk["available_bytes"] = available
+        if available < required:
+            blockers.append(f"状态目录文件系统空间不足，需 {required / GIB:.2f} GiB，"
+                            f"可用 {available / GIB:.2f} GiB。")
+
+    preview = report["preview_binding"] = {"host": host, "port": port, "available": False}
+    try:
+        check_preview_ports(port, host)
+    except PreflightError as exc:
+        blockers.append(str(exc))
+    else:
+        preview["available"] = True
+
+    mapping = report["account_mapping"] = {"status": "skipped" if not query_data else "unavailable"}
+    users = report["ruoyi_counts"]
+    if users is None:
+        return report
+    if ACCOUNT_MAPPING_REVIEW in blockers:
+        blockers.remove(ACCOUNT_MAPPING_REVIEW)
+    confirmations = report["operator_confirmations"]
+    if ACCOUNT_SUFFIX_CONFIRMATION in confirmations:
+        confirmations.remove(ACCOUNT_SUFFIX_CONFIRMATION)
+    overrides = account_overrides or {}
+    auto_suffix = bool(users["conflicting_target_logins"] and not overrides)
+    mysql = report["source_containers"]["mysql"]["mysql"]["container"]
+    database = compose_config(legacy / SOURCE_COMPOSE_FILES["mysql"])["services"]["mysql"]
+    database = database.get("environment", {}).get("MYSQL_DATABASE") or "ry"
+    try:
+        text = run(["docker", "exec", "-i", mysql, "sh", "-ec", MYSQL_CLI, "mysql", database],
+                   f"预演账号与部门映射（容器 {mysql}）", stdin=ACCOUNT_SQL)
+        accounts, orgs = build_account_plan([json.loads(line) for line in text.splitlines()], overrides,
+                                            auto_suffix=auto_suffix)
+    except (PreflightError, ValueError) as exc:
+        detail = str(exc) if isinstance(exc, PreflightError) else "旧版 MySQL 返回的账号数据格式无效。"
+        mapping.update(status="failed", error=detail)
+        blockers.append(detail)
+    else:
+        mapping.update(status="ok", users=len(accounts), departments=len(orgs),
+                       unassigned=sum(user["org"] == "unassigned" for user in accounts),
+                       overrides=len(overrides), auto_suffix=auto_suffix)
+        if auto_suffix:
+            confirmations.append(ACCOUNT_SUFFIX_CONFIRMATION)
+    return report
+
+
 class Migration:
     def __init__(self, legacy, target, work, port, account_map_file=None, *, preview_host=None,
                  ruoyi_jar=None, model_aliases=None, legacy_origins=None):
@@ -440,13 +561,10 @@ class Migration:
             fail("迁移和回滚需要 root。请使用 sudo 运行。")
         if not os.isatty(0):
             fail("迁移和回滚要求交互式终端。")
-        if any(base == self.work or base in self.work.parents or self.work in base.parents
-               for base in (self.legacy, self.target)):
-            fail("迁移状态目录必须独立于新旧部署目录。")
-        self.work.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if self.work.stat().st_uid != 0 or self.work.stat().st_mode & 0o077:
-            fail("迁移状态目录必须属于 root，权限为 0700。")
+        state_directory_parent(self.legacy, self.target, self.work)
         os.umask(0o077)
+        self.work.mkdir(mode=0o700, parents=True, exist_ok=True)
+        state_directory_parent(self.legacy, self.target, self.work)
         with (self.work / "lock").open("a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -495,8 +613,11 @@ class Migration:
             self.migrate()
 
     def initialize(self):
-        report = inspect(self.legacy, self.target, ruoyi_jar=self.ruoyi_jar)
-        blockers = [item for item in report["needs_review"] if item != ACCOUNT_MAPPING_REVIEW]
+        overrides = read_account_map(self.account_map_file)
+        report = inspect_migration(self.legacy, self.target, work=self.work, port=self.port,
+                                   host=self.preview_host, ruoyi_jar=self.ruoyi_jar,
+                                   account_overrides=overrides)
+        blockers = report["needs_review"]
         if blockers:
             fail("预检需要处理：" + "；".join(blockers))
         for warning in report["warnings"]:
@@ -515,28 +636,11 @@ class Migration:
         if not old["fastgpt"] or "mysql" not in old["mysql"]:
             fail("无法识别旧版 Compose 项目。请先启动并完成只读预检。")
         target_seed = directory_identity(self.target / "data")
-        if self.work.stat().st_dev != target_seed[0] or self.target.stat().st_dev != target_seed[0]:
-            fail("状态目录必须与新版部署在同一文件系统，以便切换时原子移动数据目录。")
-        if self.target_seed_backup.exists() or self.target_seed_backup.is_symlink():
-            fail("状态目录已保存另一份新版初始数据，请使用新的状态目录。")
-        bytes_to_copy = sum(report["source_data_allocated_bytes"].values())
-        if shutil.disk_usage(self.work).free < bytes_to_copy * 4 + 1024 ** 3:
-            fail("可用空间不足以保存冷备、源副本及新版候选数据。")
-        check_preview_ports(self.port, self.preview_host)
-        overrides = load_json(self.account_map_file) if self.account_map_file else {}
-        if not isinstance(overrides, dict) or not all(isinstance(value, str) for value in overrides.values()):
-            fail("账号映射文件必须是旧用户 ID 到新账号字符串的 JSON 对象。")
-        auto_suffix = bool(report["ruoyi_counts"]["conflicting_target_logins"])
-        if auto_suffix and not overrides:
+        bytes_to_copy = report["migration_disk"]["source_bytes"]
+        auto_suffix = report["account_mapping"]["auto_suffix"]
+        if auto_suffix:
             confirm("后缀", "发现目标账号重名。保留原带字母账号，冲突数字账号均追加 _旧用户ID。"
                     "如需自定义映射，选 2 暂停，再用 --account-map-file 指定映射。")
-        mysql = old["mysql"]["mysql"]["container"]
-        database = compose_config(self.legacy / "ry/docker-compose-mysql.yml")["services"]["mysql"]
-        database = database.get("environment", {}).get("MYSQL_DATABASE") or "ry"
-        text = run(["docker", "exec", "-i", mysql, "sh", "-ec", MYSQL_CLI, "mysql", database],
-                   "预演账号与部门映射", stdin=ACCOUNT_SQL)
-        build_account_plan([json.loads(line) for line in text.splitlines()], overrides,
-                           auto_suffix=auto_suffix and not overrides)
         preview = f"临时验收地址：http://{self.preview_host}:{self.port}。"
         if not IPv4Address(self.preview_host).is_loopback:
             preview += "请确认仅可信的运维局域网可访问。"
@@ -554,7 +658,7 @@ class Migration:
             "manual_ruoyi": manual_ruoyi, "preview_port": self.port,
             "preview_host": self.preview_host, "target_project": report["target_project"],
             "target_seed": target_seed,
-            "account_overrides": overrides, "account_auto_suffix": auto_suffix and not overrides,
+            "account_overrides": overrides, "account_auto_suffix": auto_suffix,
             "model_aliases": self.model_aliases or {},
             "legacy_origins": self.legacy_origins or [],
             "source_files": capture_files(source_files(self.legacy)),
@@ -1111,8 +1215,12 @@ def check_preview_ports(port, host):
         try:
             with socket.socket() as sock:
                 sock.bind((address, port))
-        except OSError:
-            fail(f"无法监听 {address}:{port}。请确认地址属于本机且端口可用。")
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                fail(f"验收端口已占用：{address}:{port}。")
+            if exc.errno == errno.EADDRNOTAVAIL:
+                fail(f"验收地址不属于本机：{address}。")
+            fail(f"无法绑定验收端口 {address}:{port}（{exc.strerror or type(exc).__name__}）。")
 
 
 def wait_http(port, route, timeout, *, host=LOCALHOST):
@@ -2265,7 +2373,7 @@ def build_account_plan(rows, overrides=None, *, auto_suffix=False):
     usernames = {}
     for row in user_rows:
         ident = row["id"]
-        normalized = row["login"].strip().lower()
+        normalized = (row["login"] or "").strip().lower()
         numeric = bool(re.fullmatch(r"[0-9]+", normalized))
         username = overrides.get(ident, "u" + normalized if numeric else normalized).strip().lower()
         if not re.fullmatch(r"[a-z][a-z0-9_.-]{0,99}", username) or username == "root":
@@ -2302,7 +2410,7 @@ def build_account_plan(rows, overrides=None, *, auto_suffix=False):
         if re.fullmatch(r"\+?[0-9 -]{5,20}", phone):
             legacy["phone"] = phone
         accounts.append({
-            "id": row["id"], "oldLogin": row["login"], "username": username,
+            "id": row["id"], "oldLogin": row["login"] or "", "username": username,
             "name": (row["name"] or "").strip() or username,
             "oldDept": row["dept"] or "", "org": org,
             "status": "active" if row["status"] == "0" else "forbidden",

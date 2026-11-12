@@ -8,7 +8,8 @@ from pathlib import Path
 import subprocess
 import sys
 
-from migration_preflight import PreflightError, inspect, read_model_map
+from migration_preflight import LOCALHOST, PreflightError, read_model_map
+from migration_runtime import DEFAULT_PREVIEW_PORT, DEFAULT_STATE_DIR, inspect_migration, read_account_map
 
 
 def preview_ip(value):
@@ -45,7 +46,7 @@ def main():
     parser.add_argument("--target", type=Path, default=Path("/opt/jianmen-deploy"))
     parser.add_argument("--ruoyi-jar", type=Path, help="旧版若依实际启动的 JAR 路径")
     parser.add_argument("--skip-data", action="store_true", help="跳过旧版数据库盘点")
-    parser.add_argument("--state-dir", type=Path, default=Path("/opt/jianmen-migration-state"),
+    parser.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR,
                         help="冷备和迁移状态目录")
     parser.add_argument("--preview-host", type=preview_ip,
                         help="候选验收绑定的本机 IPv4 地址，首次运行默认 127.0.0.1")
@@ -57,20 +58,25 @@ def main():
     args = parser.parse_args()
     if args.legacy_origin and args.command != "migrate":
         parser.error("--legacy-origin 仅用于 migrate 的切换前体检")
+    if args.preview_port is not None and not 1024 <= args.preview_port <= 65535:
+        parser.error("验收端口必须在 1024 至 65535 之间")
+    if args.command != "inspect" and args.skip_data:
+        parser.error("--skip-data 仅用于 inspect")
     try:
         legacy, target = args.legacy.resolve(), args.target.resolve()
         model_aliases = read_model_map(args.model_map_file) if args.model_map_file else None
+        work = args.state_dir.resolve()
         if args.command != "inspect":
-            if args.skip_data or (args.preview_port is not None and
-                                  not 1024 <= args.preview_port <= 65535):
-                parser.error("迁移需要盘点源数据，验收端口必须在 1024 至 65535 之间")
             from migration_runtime import Migration
-            Migration(legacy, target, args.state_dir.resolve(), args.preview_port,
+            Migration(legacy, target, work, args.preview_port,
                       args.account_map_file, preview_host=args.preview_host,
                       ruoyi_jar=args.ruoyi_jar, model_aliases=model_aliases,
                       legacy_origins=args.legacy_origin).execute(args.command)
             return 0
-        report = inspect(legacy, target, query_data=not args.skip_data, ruoyi_jar=args.ruoyi_jar)
+        report = inspect_migration(
+            legacy, target, work=work, port=args.preview_port or DEFAULT_PREVIEW_PORT,
+            host=args.preview_host or LOCALHOST, query_data=not args.skip_data, ruoyi_jar=args.ruoyi_jar,
+            account_overrides=read_account_map(args.account_map_file))
         if model_aliases is not None:
             report["embedding_model_aliases"] = model_aliases
         print(json.dumps(report, ensure_ascii=False, indent=2))

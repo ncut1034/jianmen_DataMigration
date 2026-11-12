@@ -70,13 +70,21 @@ cd ..
 
 ## 2. 运行预检
 
-在迁移脚本目录执行。
+在迁移脚本目录执行。预检和迁移使用相同的状态目录、验收地址和账号映射参数。
 
 ```bash
-sudo python3 migrate.py inspect
+sudo python3 migrate.py inspect --state-dir /opt/jianmen-migration-state \
+  --preview-host 192.168.1.199 --preview-port 18080
 ```
 
-预检不修改业务数据。检查输出的 `needs_review`、授权席位、源数据盘点、镜像和磁盘。预检通过退出码为 `0`，有待处理项为 `2`，命令执行失败为 `1`。`operator_confirmations` 中的重名提示会在迁移时再次确认后缀规则。若仍有无法映射的账号，按旧用户 ID 指定新账号后重试。
+预检不修改业务数据或创建状态目录。除授权、源数据和镜像外，它会检查以下项目。
+
+- `state_directory` 检查状态目录与新旧部署的隔离、已有目录的 root 属主和 `0700` 权限，以及状态目录和新版数据是否在同一文件系统。目录尚未创建时，按最近的现有父目录检查。
+- `migration_disk` 列出状态目录文件系统的可用字节数和首次迁移所需字节数。
+- `preview_binding` 实际试绑候选地址和回环端口，检查地址归属和当前端口占用。
+- `account_mapping` 用迁移时相同的逻辑只读试算账号和部门，输出数量和冲突原因。使用 `--skip-data` 时跳过账号试算。
+
+检查输出的 `needs_review`。预检通过退出码为 `0`，有待处理项为 `2`，命令执行失败为 `1`。`operator_confirmations` 中的重名提示会在迁移时再次确认后缀规则。若仍有无法映射的账号，按旧用户 ID 指定新账号后重试。
 
 脚本优先识别旧版 `ry/` 下正在运行的若依 JAR。若依未运行时，可识别目录中唯一的 `ruoyi-admin*.jar`。有多个候选或使用其他路径时，在预检和迁移命令中传入 `--ruoyi-jar /实际路径/应用.jar`。重试和回滚会读取状态记录中的已选路径。
 
@@ -88,7 +96,7 @@ sudo python3 migrate.py inspect
 }
 ```
 
-将映射保存为 UTF-8 JSON 文件，并在 `migrate` 命令中传入 `--account-map-file /实际路径/账号映射.json`。新版账号规则会在停机前校验。
+将映射保存为 UTF-8 JSON 文件，在 `inspect` 和 `migrate` 命令中都传入 `--account-map-file /实际路径/账号映射.json`。新版账号规则会在停机前校验。
 
 ### 知识库嵌入模型映射
 
