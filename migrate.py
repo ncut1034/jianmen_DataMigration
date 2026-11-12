@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from migration_preflight import PreflightError, inspect
+from migration_preflight import PreflightError, inspect, read_model_map
 
 
 def preview_ip(value):
@@ -38,9 +38,11 @@ def main():
                         help="候选验收绑定的本机 IPv4 地址，首次运行默认 127.0.0.1")
     parser.add_argument("--preview-port", type=int, help="隔离验收端口，首次运行默认 18080")
     parser.add_argument("--account-map-file", type=Path, help="按旧用户 ID 指定新账号的 JSON 文件")
+    parser.add_argument("--model-map-file", type=Path, help="旧知识库嵌入模型名到新版模型名的 JSON 文件")
     args = parser.parse_args()
     try:
         legacy, target = args.legacy.resolve(), args.target.resolve()
+        model_aliases = read_model_map(args.model_map_file) if args.model_map_file else None
         if args.command != "inspect":
             if args.skip_data or (args.preview_port is not None and
                                   not 1024 <= args.preview_port <= 65535):
@@ -48,9 +50,11 @@ def main():
             from migration_runtime import Migration
             Migration(legacy, target, args.state_dir.resolve(), args.preview_port,
                       args.account_map_file, preview_host=args.preview_host,
-                      ruoyi_jar=args.ruoyi_jar).execute(args.command)
+                      ruoyi_jar=args.ruoyi_jar, model_aliases=model_aliases).execute(args.command)
             return 0
         report = inspect(legacy, target, query_data=not args.skip_data, ruoyi_jar=args.ruoyi_jar)
+        if model_aliases is not None:
+            report["embedding_model_aliases"] = model_aliases
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 2 if report["needs_review"] else 0
     except (PreflightError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:

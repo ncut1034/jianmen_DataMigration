@@ -413,7 +413,7 @@ def source_compose_args(path, project):
 
 class Migration:
     def __init__(self, legacy, target, work, port, account_map_file=None, *, preview_host=None,
-                 ruoyi_jar=None):
+                 ruoyi_jar=None, model_aliases=None):
         self.legacy = legacy
         self.target = target
         self.work = work
@@ -423,6 +423,7 @@ class Migration:
         self.preview_host = preview_host or LOCALHOST
         self.account_map_file = account_map_file
         self.ruoyi_jar = ruoyi_jar.resolve() if ruoyi_jar is not None else None
+        self.model_aliases = model_aliases
         self.ledger = work / "state.json"
         self.backup = work / "backup"
         self.target_seed_backup = work / "target-data.before"
@@ -484,6 +485,10 @@ class Migration:
         else:
             if self.state is not None:
                 path_checks(self.legacy, self.target, self.ruoyi_jar)
+                if self.model_aliases is not None and self.model_aliases != self.state.get("model_aliases", {}):
+                    if self.state["phase"] not in ("stopping", "frozen") or self.state["cutover_started"]:
+                        fail("本次候选已完成验证或已切换，模型映射不能再修改。")
+                    self.update(model_aliases=self.model_aliases)
             self.migrate()
 
     def initialize(self):
@@ -547,6 +552,7 @@ class Migration:
             "preview_host": self.preview_host, "target_project": report["target_project"],
             "target_seed": target_seed,
             "account_overrides": overrides, "account_auto_suffix": auto_suffix and not overrides,
+            "model_aliases": self.model_aliases or {},
             "source_files": capture_files(source_files(self.legacy)),
             "target_files": capture_files(target_files(self.target)),
             "image_ids": report["image_ids"], "attempt": None,
@@ -1427,10 +1433,12 @@ class Stage:
                 fail(f"对象迁移前后键名或大小不一致：{bucket}。")
         save_json(self.path / "object-counts.json", {bucket: len(items) for bucket, items in mapped.items()})
 
-    def api(self, route, data=None, *, key=None, timeout=120, label=None):
+    def api(self, route, data=None, *, key=None, token=None, timeout=120, label=None):
         headers = {}
         if key:
             headers["rootkey"] = key
+        if token:
+            headers["Cookie"] = "fastgpt_token=" + urllib.parse.quote(token, safe="")
         try:
             output = endpoint(self.port, route, data, headers, timeout, host=self.host)
             response = json.loads(output)
@@ -1483,7 +1491,7 @@ totals.appIds = db.apps.find({type:{$nin:['folder','toolFolder']}}, {_id:1})
     .sort({_id:1}).map(x=>x._id.valueOf());
 totals.datasetIds = db.datasets.find({}, {_id:1}).sort({_id:1}).map(x=>x._id.valueOf());
 totals.vectorModels = db.datasets.find({type:{$ne:'folder'},vectorModel:{$type:'string'}},
-    {vectorModel:1}).sort({_id:1}).map(x=>({id:x._id.valueOf(), model:x.vectorModel}));
+    {name:1,vectorModel:1}).sort({_id:1}).map(x=>({id:x._id.valueOf(), name:x.name, model:x.vectorModel}));
 totals.legacyModels = db.system_models.countDocuments({});
 totals.v1 = db.apps.countDocuments({type:{$in:['simple','advanced']},version:{$ne:'v2'}});
 totals.customSystemTools = db.app_system_plugins.countDocuments({});
@@ -1527,7 +1535,7 @@ print(JSON.stringify(totals));
         wait_http(self.port, LICENSE_STATUS_ROUTE, 600, host=self.host)
         self.check_activation("4.16.2")
         self.ensure_root_ownership(baseline)
-        self.upgrade_416(baseline)
+        self.upgrade_416(baseline, migration.state.get("model_aliases", {}))
         self.validate_resources(baseline)
         self.install_accounts(accounts, orgs, baseline, initial_password)
         migration.update(phase="candidate_ready")
@@ -1626,7 +1634,7 @@ print(JSON.stringify(db.resource_permissions.countDocuments(sharedFilter)));
         assert_upgrade_result(result, "initv4151")
         self.stop("bridge-415", "glowlink-plugin")
 
-    def upgrade_416(self, baseline):
+    def upgrade_416(self, baseline, aliases):
         print("执行 HTTP 工具、沙盒、工具 Schema 和模型引用迁移。", flush=True)
         for route in ("4160/initHttpToolSchema", "4160/initUserSandbox",
                       "4161/initToolJsonSchemaStorage"):
@@ -1635,13 +1643,138 @@ print(JSON.stringify(db.resource_permissions.countDocuments(sharedFilter)));
         database = self.config["new_mongo"]
         model_count = lambda: self.mongo(
             "glowlink-mongo", database, "print(db.ai_models.countDocuments({scope:'system'}));")
-        if baseline["legacyModels"] or baseline["apps"] or baseline["datasets"]:
+        run_backfill = baseline["legacyModels"] or baseline["apps"] or baseline["datasets"]
+        if run_backfill:
             self.wait("新版系统模型初始化", model_count, 180)
-            self.dry_and_apply("4163/backfillModelReferences")
-        elif model_count():
-            self.dry_and_apply("4163/backfillModelReferences")
+        if run_backfill or model_count():
+            self.validate_vector_models(baseline, aliases, bind=True)
+            result = self.dry_and_apply("4163/backfillModelReferences")
+            self.report_model_backfill(result)
+            self.validate_vector_models(baseline, aliases)
         if baseline["team_group_members"]:
             self.dry_and_apply("4164/backfillGroupMemberTeamId")
+
+    def report_model_backfill(self, result):
+        if not isinstance(result, dict):
+            fail("4163 未返回模型回填统计，请检查候选升级报告。")
+        references = result.get("references") or result.get("groups") or result
+        report = {scope: {key: stats.get(key, 0)
+                          for key in ("scanned", "missing", "unresolved", "conflicts")}
+                  for scope, stats in references.items() if isinstance(stats, dict)}
+        path = self.path / "model-backfill-summary.json"
+        save_json(path, report)
+        for scope, stats in report.items():
+            if stats["missing"] or stats["unresolved"]:
+                print(f"模型回填 {scope}：缺失 {stats['missing']}，未解析 {stats['unresolved']}。"
+                      f"报告：{path}", flush=True)
+        if any(stats["conflicts"] for stats in report.values()):
+            fail(f"模型回填出现写入冲突。请检查 {path}。")
+
+    def validate_vector_models(self, baseline, aliases, *, bind=False):
+        mongo = "glowlink-mongo"
+        database = self.config["new_mongo"]
+        inventory = self.mongo(mongo, database, """
+const id = value => value instanceof ObjectId ? value.valueOf() : value || null;
+const models = db.ai_models.find({scope:'system'}, {model:1,type:1,isActive:1}).map(row => ({
+    id:id(row._id), name:row.model, type:row.type || null, active:row.isActive === true
+}));
+const datasets = db.datasets.find({type:{$ne:'folder'}}, {vectorModel:1,vectorModelId:1}).map(row => ({
+    id:id(row._id), old:row.vectorModel || null, modelId:id(row.vectorModelId)
+}));
+print(JSON.stringify({models,datasets}));
+""", timeout=1800)
+        path = self.path / "vector-models.json"
+        rows = vector_model_rows(baseline["vectorModels"], inventory, aliases, verify_binding=not bind)
+        used = {row["oldModel"] for row in rows}
+        report = {"stage": "plan" if bind else "verify", "rows": rows,
+                  "unusedAliases": sorted(aliases.keys() - used)}
+        save_json(path, report)
+        issues = sum(bool(row["issue"]) for row in rows)
+        if issues:
+            fail(f"{issues} 个知识库的嵌入模型未通过校验。请核对显式映射与启用状态：{path}。")
+        if bind:
+            changes = [row for row in rows if row["currentModelId"] != row["expectedModelId"]]
+            if changes:
+                program = "const changes=" + json.dumps(changes) + r""";
+const session = db.getMongo().startSession();
+try {
+    session.startTransaction({writeConcern:{w:'majority'}});
+    const datasets = session.getDatabase(db.getName()).datasets;
+    for (const row of changes) {
+        const query = {_id:ObjectId(row.id),vectorModel:row.oldModel};
+        const before = datasets.findOne(query, {vectorModelId:1});
+        const current = before && before.vectorModelId;
+        const id = current instanceof ObjectId ? current.valueOf() : current || null;
+        if (!before || id !== row.currentModelId) throw Error('Dataset model changed during migration');
+        const result = datasets.updateOne(query, {$set:{vectorModelId:row.expectedModelId}});
+        if (result.matchedCount !== 1) throw Error('Dataset model binding not written');
+    }
+    session.commitTransaction();
+    print('MIGRATION_VECTOR_BINDINGS_OK');
+} finally {
+    session.endSession();
+}
+"""
+                output = self.exec(mongo, "sh", "-ec", MONGO_SCRIPT_CLI, "mongo", database,
+                                   stdin=program, timeout=1800)
+                if "MIGRATION_VECTOR_BINDINGS_OK" not in output.splitlines():
+                    fail(f"知识库嵌入模型绑定未完成，请检查 {path}。")
+            return
+        self.probe_mapped_embeddings(report, path)
+        print(f"已校验 {len(rows)} 个知识库的嵌入模型绑定。报告：{path}", flush=True)
+
+    def probe_mapped_embeddings(self, report, path):
+        mapped = [row for row in report["rows"] if row["resolution"] == "alias"]
+        if not mapped:
+            return
+        ids = ", ".join("'" + row["id"] + "'" for row in mapped)
+        query = ("SELECT dataset_id, min(vector_dims(vector)), max(vector_dims(vector)) "
+                 f"FROM public.modeldata WHERE dataset_id IN ({ids}) GROUP BY dataset_id;")
+        probes = {}
+        report["probes"] = probes
+        try:
+            output = self.exec("source-pg", "sh", "-ec", PG_CMD +
+                               'exec psql -X -w -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At '
+                               '-v ON_ERROR_STOP=1', stdin=query, timeout=1800)
+            dimensions = {}
+            for line in output.splitlines():
+                dataset_id, low, high = line.split("|")
+                if low and high:
+                    dimensions[dataset_id] = [int(low), int(high)]
+            for row in mapped:
+                row["storedVectorDimensions"] = dimensions.get(row["id"])
+            token = self.login("root", self.config["new_root_password"])["token"]
+            for model_id in sorted({row["expectedModelId"] for row in mapped}):
+                rows = [row for row in mapped if row["expectedModelId"] == model_id]
+                sample = next((row for row in rows if row["storedVectorDimensions"]), rows[0])
+                probe = probes[model_id] = {"datasetId": sample["id"], "status": "testing_embedding"}
+                params = urllib.parse.urlencode({"modelId": model_id})
+                result = self.api("/api/admin/settings/model/test?" + params, token=token, timeout=60)
+                vectors = result.get("vectors") if isinstance(result, dict) else None
+                if (not isinstance(vectors, list) or len(vectors) != 1
+                        or not isinstance(vectors[0], list) or not vectors[0]):
+                    fail(f"模型 {sample['expectedModel']} 未返回有效嵌入向量。")
+                dimension = probe["vectorDimension"] = len(vectors[0])
+                if any(row["storedVectorDimensions"] not in (None, [dimension, dimension])
+                       for row in rows):
+                    fail(f"模型 {sample['expectedModel']} 的检索向量维度与旧向量不一致。")
+                probe["status"] = "testing_search"
+                result = self.api("/api/core/dataset/searchTest", {
+                    "datasetId": sample["id"], "text": "migration validation",
+                    "searchMode": "embedding", "usingReRank": False, "limit": 100,
+                }, token=token, timeout=60)
+                if not isinstance(result, dict) or not isinstance(result.get("list"), list):
+                    fail(f"知识库 {sample['id']} 未返回有效检索结果。")
+                probe.update(status="passed", hits=len(result["list"]))
+        except PreflightError as exc:
+            report["probeError"] = str(exc)
+            for probe in probes.values():
+                if probe["status"] != "passed":
+                    probe["failedAt"] = probe["status"]
+                    probe["status"] = "failed"
+            fail(f"显式映射的嵌入模型调用或检索未通过。明细：{path}。")
+        finally:
+            save_json(path, report)
 
     def normalize_legacy_workflow_config(self):
         # Mirrors the supported Glowlink migration in
@@ -1670,20 +1803,6 @@ print(JSON.stringify(db.resource_permissions.countDocuments(sharedFilter)));
                 fail(f"资源验收不一致：{key}。请核对候选报告。")
         if after["gridfsRefs"]:
             fail("升级后仍有知识库记录引用 GridFS，拒绝切换。")
-        if before["vectorModels"]:
-            query = "const expected=" + json.dumps(before["vectorModels"]) + r""";
-let mismatches=0;
-for(const row of expected) {
-    const dataset=db.datasets.findOne({_id:ObjectId(row.id)});
-    const model=dataset && dataset.vectorModelId
-        ? db.ai_models.findOne({_id:ObjectId(String(dataset.vectorModelId))})
-        : null;
-    if(!model || model.model!==row.model) mismatches++;
-}
-print(JSON.stringify(mismatches));
-"""
-            if self.mongo("glowlink-mongo", self.config["new_mongo"], query):
-                fail("新版引用的嵌入模型与旧知识库不一致，需核对旧模型渠道后再切换。")
         # A file row keeps its key and the MinIO private bucket changes independently.
         keys = self.mongo("glowlink-mongo", self.config["new_mongo"], """
 const fileRows = db.dataset_collections.find({type:'file'}, {fileId:1,_id:0}).toArray();
@@ -1910,6 +2029,50 @@ print(JSON.stringify(rows.length));
 """
         if self.mongo("glowlink-mongo", database, code, timeout=900) != len(ciphertexts):
             fail("未能校验新版数据密钥更新。")
+
+
+def vector_model_rows(expected, inventory, aliases, *, verify_binding):
+    models_by_name = defaultdict(list)
+    for model in inventory["models"]:
+        models_by_name[model.get("name")].append(model)
+    models_by_id = {model["id"]: model for model in inventory["models"]}
+    datasets = {row["id"]: row for row in inventory["datasets"]}
+    rows = []
+    for source in expected:
+        dataset_id = source["id"]
+        old_name = source["model"]
+        name = aliases.get(old_name, old_name)
+        matches = models_by_name[name]
+        model = matches[0] if len(matches) == 1 else {}
+        dataset = datasets.get(dataset_id)
+        current_id = dataset["modelId"] if dataset else None
+        current = models_by_id.get(current_id, {})
+        issue = None
+        if not isinstance(dataset_id, str) or not re.fullmatch(r"[a-f0-9]{24}", dataset_id):
+            issue = "invalid_dataset_id"
+        elif not dataset:
+            issue = "missing_dataset"
+        elif dataset["old"] != old_name:
+            issue = "legacy_model_changed"
+        elif not matches:
+            issue = "model_not_registered"
+        elif len(matches) != 1:
+            issue = "ambiguous_model_name"
+        elif model["type"] != "embedding":
+            issue = "wrong_model_type"
+        elif not model["active"]:
+            issue = "disabled_model"
+        elif verify_binding and current_id != model["id"]:
+            issue = "unexpected_binding"
+        rows.append({
+            "id": dataset_id, "dataset": source.get("name"), "oldModel": old_name,
+            "resolution": "alias" if name != old_name else "exact",
+            "expectedModel": name, "expectedModelId": model.get("id"),
+            "expectedType": model.get("type"), "expectedActive": model.get("active"),
+            "currentModelId": current_id, "currentModel": current.get("name"),
+            "currentType": current.get("type"), "currentActive": current.get("active"), "issue": issue,
+        })
+    return rows
 
 
 def assert_upgrade_result(result, route):

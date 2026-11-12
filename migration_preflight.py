@@ -44,6 +44,29 @@ class PreflightError(Exception):
     pass
 
 
+def read_model_map(path):
+    def unique_names(pairs):
+        result = {}
+        for old, new in pairs:
+            if old in result:
+                raise PreflightError(f"模型映射文件含重复的旧模型名：{old}")
+            result[old] = new
+        return result
+
+    try:
+        aliases = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_names)
+    except (OSError, ValueError):
+        raise PreflightError(f"无法读取模型映射 JSON：{path}") from None
+    if not isinstance(aliases, dict) or any(
+        not old.strip() or old.strip() != old or not isinstance(new, str)
+        or not new.strip() or new.strip() != new for old, new in aliases.items()
+    ):
+        raise PreflightError("模型映射须为旧模型名到新版模型名的 JSON 对象，名称区分大小写。")
+    if any(old != new and aliases.get(new, new) != new for old, new in aliases.items()):
+        raise PreflightError("模型映射的目标须直接指向新版模型名，不能串联多个别名。")
+    return aliases
+
+
 def endpoint(port, route, data=None, headers=None, timeout=20, *, host=LOCALHOST):
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *args, **kwargs):
