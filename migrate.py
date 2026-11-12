@@ -9,7 +9,9 @@ import subprocess
 import sys
 
 from migration_preflight import LOCALHOST, PreflightError, read_model_map
-from migration_runtime import DEFAULT_PREVIEW_PORT, DEFAULT_STATE_DIR, inspect_migration, read_account_map
+from migration_runtime import (
+    DEFAULT_PREVIEW_PORT, DEFAULT_STATE_DIR, error_detail, inspect_migration, read_account_map,
+)
 
 
 def preview_ip(value):
@@ -82,8 +84,7 @@ def main():
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 2 if report["needs_review"] else 0
     except (PreflightError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
-        detail = str(exc) if isinstance(exc, PreflightError) else type(exc).__name__
-        print(f"{args.command} 失败：{detail}", file=sys.stderr)
+        print(f"{args.command} 失败：{error_detail(exc)}", file=sys.stderr)
         if args.command == "migrate":
             print(f"如已停机，使用相同路径参数执行 rollback 或核实后重试 migrate。"
                   f" 状态目录：{args.state_dir}", file=sys.stderr)

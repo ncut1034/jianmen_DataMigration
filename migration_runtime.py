@@ -2,6 +2,7 @@
 
 import csv
 from collections import defaultdict
+from contextlib import contextmanager
 import errno
 import fcntl
 import getpass
@@ -17,7 +18,9 @@ import signal
 import socket
 import stat
 import subprocess
+import tempfile
 import termios
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -39,6 +42,7 @@ EARLY_COMMUNITY = ("initv4132", "initv4141", "initv4143", "initv4144",
 DEFAULT_PREVIEW_PORT = 18080
 DEFAULT_STATE_DIR = Path("/opt/jianmen-migration-state")
 GIB = 1024 ** 3
+PROGRESS_INTERVAL = 30
 DEFAULT_INITIAL_PASSWORD = "Jianmen2026"
 INITIAL_PASSWORD_SPECIALS = """!"#$%&'()*+,-./:;<=>?@[]^_`{|}~"""
 PG_CMD = 'export PGPASSWORD="$POSTGRES_PASSWORD"; '
@@ -201,6 +205,82 @@ def fail(message):
     raise PreflightError(message)
 
 
+def error_detail(exc):
+    if isinstance(exc, PreflightError):
+        return str(exc)
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return f"命令等待超时（{exc.timeout} 秒）"
+    if isinstance(exc, json.JSONDecodeError):
+        return f"JSON 格式无效（第 {exc.lineno} 行，第 {exc.colno} 列）"
+    if isinstance(exc, OSError) and exc.strerror:
+        return f"{type(exc).__name__}（{exc.strerror}）"
+    return type(exc).__name__
+
+
+def elapsed_time(start):
+    seconds = int(time.monotonic() - start)
+    minutes, seconds = divmod(seconds, 60)
+    return f"{minutes} 分 {seconds:02d} 秒" if minutes else f"{seconds} 秒"
+
+
+def byte_count(size):
+    if size < 1024 ** 2:
+        return f"{size:,} 字节"
+    if size < GIB:
+        return f"{size / 1024 ** 2:.1f} MiB"
+    return f"{size / GIB:.2f} GiB"
+
+
+@contextmanager
+def timed_task(label, *, measure=None, interval=PROGRESS_INTERVAL):
+    start = time.monotonic()
+    completed = threading.Event()
+
+    def measured_progress():
+        try:
+            value = measure() if measure else ""
+        except OSError:
+            value = ""
+        return f"，{value}" if value else ""
+
+    def heartbeat():
+        while not completed.wait(interval):
+            print(f"{label}进行中，已用 {elapsed_time(start)}{measured_progress()}。", flush=True)
+
+    print(f"开始{label}。", flush=True)
+    watcher = threading.Thread(target=heartbeat, daemon=True)
+    watcher.start()
+    try:
+        yield
+    except (PreflightError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
+        detail = error_detail(exc)
+        if detail.startswith(label):
+            detail = detail[len(label):].lstrip(" ，。") or detail
+        fail(f"{label}未完成，耗时 {elapsed_time(start)}。{detail}")
+    finally:
+        completed.set()
+        watcher.join()
+    print(f"{label}完成，耗时 {elapsed_time(start)}{measured_progress()}。", flush=True)
+
+
+def checked_process(args, *, timeout, stdin=None, stdout=None, stderr=None):
+    result = subprocess.run(args, stdin=stdin, stdout=stdout, stderr=stderr,
+                            timeout=timeout, check=False)
+    if result.returncode:
+        fail(f"命令退出码 {result.returncode}。")
+
+
+def rsync_progress(output):
+    size = os.fstat(output.fileno()).st_size
+    offset = max(0, size - 8192)
+    tail = os.pread(output.fileno(), size - offset, offset)
+    matches = list(re.finditer(rb"(?:^|[\r\n])[ \t]*([0-9,]+)[ \t]+([0-9]+)%", tail))
+    if matches:
+        transferred, percent = matches[-1].groups()
+        return f"rsync 报告 {percent.decode()}%，已传输 {byte_count(int(transferred.replace(b',', b'')))}"
+    return ""
+
+
 def dataset_file_reference_js(**parameters):
     declarations = [f"const {key}={json.dumps(value)};" for key, value in parameters.items()]
     return "\n".join(declarations + [Path(__file__).with_name("dataset_file_refs.js").read_text()])
@@ -351,15 +431,21 @@ def capture_manual_ruoyi(legacy, jar, unit):
 
 def snapshot_copy(source, dest):
     dest.mkdir(parents=True, exist_ok=True)
-    run(["rsync", "-aHAXS", "--numeric-ids", "--", str(source) + "/", str(dest) + "/"],
-        f"复制 {source}", timeout=14400)
+    with tempfile.TemporaryFile() as output:
+        with timed_task(f"复制数据 {source} → {dest}", measure=lambda: rsync_progress(output)):
+            checked_process(
+                ["rsync", "-aHAXS", "--numeric-ids", "--info=progress2,name0", "--outbuf=N",
+                 "--", str(source) + "/", str(dest) + "/"],
+                stdout=output, stderr=subprocess.PIPE, timeout=14400,
+            )
 
 
 def verify_copy(source, dest):
-    diff = run(["rsync", "-aHAXSci", "--numeric-ids", "--delete", "--dry-run", "--",
-                str(source) + "/", str(dest) + "/"], f"校验 {dest}", timeout=14400)
-    if diff.strip():
-        fail(f"副本与已冻结的源数据不一致：{dest}。")
+    with timed_task(f"校验数据副本 {dest}"):
+        diff = run(["rsync", "-aHAXSci", "--numeric-ids", "--delete", "--dry-run", "--",
+                    str(source) + "/", str(dest) + "/"], f"对比源目录 {source}", timeout=14400)
+        if diff.strip():
+            fail("副本与已冻结的源数据不一致。")
 
 
 def container_stop(names, *, storage=True):
@@ -584,6 +670,11 @@ class Migration:
                     else:
                         print(f"已暂停。请用相同参数重新执行 {command}。状态目录：{self.work}",
                               flush=True)
+                except (PreflightError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
+                    phase = self.state["phase"] if self.state else "preflight"
+                    attempt = self.state.get("attempt") if self.state else None
+                    context = f"阶段 {phase}" + (f"，候选 {attempt}" if attempt else "")
+                    raise PreflightError(f"{context}。{error_detail(exc)}") from None
 
     def run_locked(self, command):
         assert_local_docker()
@@ -815,7 +906,8 @@ class Migration:
                 name = str(file.relative_to(self.legacy)).replace("/", "-")
                 (configs / name).write_bytes(file.read_bytes())
         save_json(partial / "complete.json", {"source_files": self.state["source_files"]})
-        run(["sync", "-f", str(partial)], "持久化备份", timeout=3600)
+        with timed_task(f"持久化冷备 {partial}"):
+            run(["sync", "-f", str(partial)], "写入文件系统", timeout=3600)
         partial.rename(self.backup)
         sync_dir(self.work)
         self.update(snapshot_ready=True)
@@ -931,8 +1023,11 @@ class Migration:
             self.stop_initialized_target()
             self.quiesce()
         self.ensure_backup()
-        if shutil.disk_usage(self.work).free < self.state["source_bytes"] * 3 + 1024 ** 3:
-            fail("可用空间不足以建立候选。请核对上次失败保留的候选目录及可用空间。")
+        available = shutil.disk_usage(self.work).free
+        required = self.state["source_bytes"] * 3 + GIB
+        if available < required:
+            fail(f"可用空间不足以建立候选，需 {byte_count(required)}，可用 {byte_count(available)}。"
+                 "请核对保留的候选目录及可用空间。")
         previous = self.state["attempt"]
         if previous:
             previous_path = self.work / previous
@@ -1008,7 +1103,8 @@ class Migration:
             out.write((self.target / ".env").read_bytes())
             out.flush()
             os.fsync(out.fileno())
-        run(["sync", "-f", str(candidate)], "持久化候选数据", timeout=3600)
+        with timed_task(f"持久化候选数据 {stage.path.name}"):
+            run(["sync", "-f", str(candidate)], "写入文件系统", timeout=3600)
         self.update(cutover_started=True, phase="cutting_over")
         target_data.rename(self.target_seed_backup)
         sync_dir(self.target)
@@ -1443,7 +1539,8 @@ class Stage:
                        "--project-directory", str(path), "-p", path.name]
 
     def compose(self, *args, timeout=600):
-        return run(self.prefix + list(args), f"候选 Compose {args[0]}", cwd=self.path, timeout=timeout)
+        return run(self.prefix + list(args), f"候选 {self.path.name} Compose {args[0]}",
+                   cwd=self.path, timeout=timeout)
 
     def up(self, *services, dependencies=False):
         flags = [] if dependencies else ["--no-deps"]
@@ -1470,26 +1567,37 @@ class Stage:
         self.compose("down", "--timeout", "120", timeout=900)
 
     def cid(self, service):
-        container = self.compose("ps", "-q", service).strip()
+        try:
+            container = self.compose("ps", "-q", service).strip()
+        except PreflightError as exc:
+            fail(f"查询候选服务 {service} 容器失败。{exc}")
         if not re.fullmatch(r"[a-f0-9]{12,64}", container):
-            fail(f"候选容器 {service} 未运行。")
+            fail(f"候选 {self.path.name} 的服务 {service} 未运行。")
         return container
 
     def exec_args(self, service, *args):
         return ["docker", "exec", "-i", self.cid(service), *args]
 
-    def exec(self, service, *args, stdin=None, timeout=90):
-        return run(self.exec_args(service, *args), f"候选 {service} 数据操作",
-                   stdin=stdin, timeout=timeout)
+    def exec(self, service, *args, stdin=None, timeout=90, operation=None, progress=False):
+        command = self.exec_args(service, *args)
+        label = f"{operation or '候选数据操作'}（服务 {service}，容器 {command[3][:12]}）"
+        if progress:
+            with timed_task(label):
+                return run(command, label, stdin=stdin, timeout=timeout)
+        return run(command, label, stdin=stdin, timeout=timeout)
 
-    def mongo(self, service, name, javascript, *, timeout=240):
+    def mongo(self, service, name, javascript, *, timeout=240, operation=None, progress=False):
         output = self.exec(service, "sh", "-ec", MONGO_CLI + ' --eval "$2"',
-                           "mongo", name, javascript, timeout=timeout)
-        return json.loads(output.strip().splitlines()[-1])
+                           "mongo", name, javascript, timeout=timeout, operation=operation, progress=progress)
+        try:
+            return json.loads(output.strip().splitlines()[-1])
+        except (IndexError, ValueError):
+            fail(f"{operation or '读取候选 MongoDB'}（服务 {service}）返回的结果格式无效。")
 
     def dataset_file_refs(self, service, database, **parameters):
         output = self.exec(service, "sh", "-ec", MONGO_SCRIPT_CLI, "mongo", database,
-                           stdin=dataset_file_reference_js(**parameters), timeout=1800)
+                           stdin=dataset_file_reference_js(**parameters), timeout=1800,
+                           operation="检查知识库文件引用", progress=True)
         return json.loads(output.strip().splitlines()[-1])
 
     def wait(self, name, callback, timeout=300):
@@ -1518,16 +1626,23 @@ class Stage:
     def copy_archive(self, source, dest, archive, dump, restore):
         filename = self.path / archive
         log_path = self.path / (archive + ".log")
+        export = self.exec_args(source, *dump)
         with filename.open("wb") as out, log_path.open("wb") as log:
-            result = subprocess.run(self.exec_args(source, *dump), stdout=out, stderr=log,
-                                    timeout=14400, check=False)
-            if result.returncode or out.tell() == 0:
-                fail(f"{source} 逻辑导出失败。详见 {log_path}。")
+            label = f"导出 {archive}（服务 {source}，容器 {export[3][:12]}，日志 {log_path}）"
+            with timed_task(label, measure=lambda: f"已生成 {byte_count(filename.stat().st_size)}"):
+                checked_process(export, stdout=out, stderr=log, timeout=14400)
+                if filename.stat().st_size == 0:
+                    fail("导出文件为空。")
+        total = filename.stat().st_size
+        import_ = self.exec_args(dest, *restore)
         with filename.open("rb") as inp, log_path.open("ab") as log:
-            result = subprocess.run(self.exec_args(dest, *restore), stdin=inp, stdout=log,
-                                    stderr=log, timeout=14400, check=False)
-            if result.returncode:
-                fail(f"{dest} 逻辑导入失败。详见 {log_path}。")
+            def imported_input():
+                consumed = os.lseek(inp.fileno(), 0, os.SEEK_CUR)
+                return f"已读取输入 {byte_count(consumed)} / {byte_count(total)}"
+
+            label = f"导入 {archive}（服务 {dest}，容器 {import_[3][:12]}，日志 {log_path}）"
+            with timed_task(label, measure=imported_input):
+                checked_process(import_, stdin=inp, stdout=log, stderr=log, timeout=14400)
 
     def restore_stores(self):
         self.wait_mongo("source-mongo", self.config["old_mongo"])
@@ -1555,11 +1670,13 @@ class Stage:
             )
         self.copy_objects()
 
-    def mc(self, *args, timeout=900):
-        return self.exec("source-fastgpt-minio", "mc", "--json", *args, timeout=timeout)
+    def mc(self, *args, timeout=900, operation=None, progress=False):
+        return self.exec("source-fastgpt-minio", "mc", "--json", *args, timeout=timeout,
+                         operation=operation, progress=progress)
 
     def object_manifest(self, alias, bucket):
-        output = self.mc("ls", "--recursive", f"{alias}/{bucket}")
+        output = self.mc("ls", "--recursive", f"{alias}/{bucket}",
+                         operation=f"读取对象清单 {alias}/{bucket}", progress=True)
         objects = {}
         for line in output.splitlines():
             item = json.loads(line)
@@ -1591,7 +1708,9 @@ class Stage:
             if set(source_items) & set(mapped[target]):
                 fail("多个旧桶含同名对象，拒绝覆盖。")
             if source_items:
-                self.mc("mirror", "origin/" + bucket, "candidate/" + target, timeout=14400)
+                self.mc("mirror", "origin/" + bucket, "candidate/" + target, timeout=14400,
+                        operation=f"复制对象桶 {bucket} → {target}（共 {len(source_items)} 个对象）",
+                        progress=True)
             mapped[target].update(source_items)
         for bucket, expected in mapped.items():
             if self.object_manifest("candidate", bucket) != expected:
@@ -1621,8 +1740,10 @@ class Stage:
 
     def upgrade(self, route, data, label, *, old_key=False):
         key = self.config["old_root_key" if old_key else "new_root_key"]
-        print(f"执行候选升级接口 {route}（{label}）", flush=True)
-        return self.api("/api/admin/" + route, data, key=key, timeout=7200, label=label)
+        service = ("bridge-414" if route in EARLY_COMMUNITY else "bridge-415") if old_key else "glowlink-app"
+        container = self.cid(service)[:12]
+        with timed_task(f"执行升级接口 {label}（服务 {service}，容器 {container}）"):
+            return self.api("/api/admin/" + route, data, key=key, timeout=7200, label=label)
 
     def dry_and_apply(self, route, *, old_key=False, body=None, needed=None):
         stem = route.replace("/", "-")
@@ -1665,7 +1786,7 @@ totals.gridfsRefs = db.dataset_collections.countDocuments({
 })+db.dataset_collections.countDocuments({type:'file',fileId:{$type:'objectId'}});
 totals.completedFileMigrations = db.dataset_migration_logs.countDocuments({status:'completed'});
 print(JSON.stringify(totals));
-""")
+""", operation="盘点资源与校验基线", progress=True)
 
     def prepare(self, migration, initial_password):
         self.up("source-mongo", "source-pg", "source-aiproxy-pg", "source-fastgpt-minio",
@@ -1924,7 +2045,8 @@ try {
         try:
             output = self.exec("source-pg", "sh", "-ec", PG_CMD +
                                'exec psql -X -w -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At '
-                               '-v ON_ERROR_STOP=1', stdin=query, timeout=1800)
+                               '-v ON_ERROR_STOP=1', stdin=query, timeout=1800,
+                               operation="核对旧知识库向量维度", progress=True)
             dimensions = {}
             for line in output.splitlines():
                 dataset_id, low, high = line.split("|")
@@ -1971,7 +2093,8 @@ try {
         def check(apply, mode):
             result = self.mongo("glowlink-mongo", self.config["new_mongo"],
                                 "const apply=" + json.dumps(apply) + ";\n" +
-                                LEGACY_WORKFLOW_CONFIG_JS, timeout=1800)
+                                LEGACY_WORKFLOW_CONFIG_JS, timeout=1800,
+                                operation=f"校验工作流配置 {mode}", progress=True)
             save_json(self.path / f"workflow-config-{mode}.json", result)
             if result["issues"]:
                 fail("存在无法安全迁入 chatConfig 的旧工作流设置，请查看候选报告。")
@@ -1988,9 +2111,9 @@ try {
         for key in ("rootId", "memberId", "teamId", "appIds", "datasetIds",
                     "dataset_collections", "dataset_datas", "dataset_data_texts", "app_versions"):
             if after[key] != before[key]:
-                fail(f"资源验收不一致：{key}。请核对候选报告。")
+                fail(f"候选 glowlink-mongo 与源 source-mongo 的资源校验不一致：{key}。")
         if after["gridfsRefs"]:
-            fail("升级后仍有知识库记录引用 GridFS，拒绝切换。")
+            fail("候选 glowlink-mongo 仍有知识库记录引用 GridFS，拒绝切换。")
 
     def validate_resources(self, before):
         after = self.resource_state("glowlink-mongo", self.config["new_mongo"])
@@ -2003,20 +2126,21 @@ print(JSON.stringify(fileRows.map(row=>String(row.fileId || ''))));
         objects = self.object_manifest("candidate", self.config["private_bucket"])
         missing = sum(key not in objects for key in keys)
         if missing:
-            fail(f"候选私有桶缺少 {missing} 个知识库原文件对象引用。")
+            fail(f"候选 glowlink-minio 私有桶缺少 {missing} 个知识库原文件对象引用。")
         legacy_images = self.validate_legacy_dataset_images()
-        def pg_rows(service, query):
+        def pg_rows(service, query, operation):
             return self.exec(service, "sh", "-ec", PG_CMD +
                              'exec psql -X -w -U "$POSTGRES_USER" -d "$POSTGRES_DB" '
-                             '-Atc "$1"', "psql", query, timeout=1800).splitlines()
+                             '-Atc "$1"', "psql", query, timeout=1800,
+                             operation=operation, progress=True).splitlines()
 
-        vector_source = pg_rows("source-pg", VECTOR_CHECK_SQL)
-        if vector_source != pg_rows("glowlink-vector", VECTOR_CHECK_SQL):
-            fail("知识库向量的标识、归属或向量值在迁移前后不一致。")
+        vector_source = pg_rows("source-pg", VECTOR_CHECK_SQL, "计算源知识库向量校验值")
+        if vector_source != pg_rows("glowlink-vector", VECTOR_CHECK_SQL, "计算候选知识库向量校验值"):
+            fail("source-pg 与 glowlink-vector 的向量标识、归属或向量值不一致。")
         channels = "SELECT COUNT(*) FROM public.channels"
-        channel_source = pg_rows("source-aiproxy-pg", channels)
-        if channel_source != pg_rows("glowlink-aiproxy-pg", channels):
-            fail("模型渠道数量在迁移前后不一致。")
+        channel_source = pg_rows("source-aiproxy-pg", channels, "统计源模型渠道")
+        if channel_source != pg_rows("glowlink-aiproxy-pg", channels, "统计候选模型渠道"):
+            fail("source-aiproxy-pg 与 glowlink-aiproxy-pg 的模型渠道数量不一致。")
         counts = {"modeldata": sum(int(line.split("|", 1)[0]) for line in vector_source),
                   "channels": int(channel_source[0])}
         save_json(self.path / "validated-resources.json",
@@ -2046,10 +2170,12 @@ for (const id of ids) {
 }
 print(JSON.stringify({references:ids.size,images:images}));
 """
-        original = self.mongo("source-mongo", self.config["old_mongo"], query, timeout=1800)
-        candidate = self.mongo("glowlink-mongo", self.config["new_mongo"], query, timeout=1800)
+        original = self.mongo("source-mongo", self.config["old_mongo"], query, timeout=1800,
+                              operation="读取源知识库图片校验值", progress=True)
+        candidate = self.mongo("glowlink-mongo", self.config["new_mongo"], query, timeout=1800,
+                               operation="读取候选知识库图片校验值", progress=True)
         if any(candidate["images"].get(key) != digest for key, digest in original["images"].items()):
-            fail("候选缺少旧版知识库 MongoDB 图片引用或图片内容已变化。")
+            fail("候选 glowlink-mongo 缺少旧知识库图片引用或与 source-mongo 的图片内容不一致。")
         return {
             "verifiedLegacyDatasetImages": len(original["images"]),
             "missingLegacyDatasetImagesAtSource": original["references"] - len(original["images"]),
@@ -2115,7 +2241,8 @@ print(JSON.stringify({references:ids.size,images:images}));
         report = {"status": "checking"}
         save_json(path, report)
         try:
-            inventory = self.mongo("glowlink-mongo", self.config["new_mongo"], SCAN, timeout=1800)
+            inventory = self.mongo("glowlink-mongo", self.config["new_mongo"], SCAN, timeout=1800,
+                                   operation="扫描候选模型、旧地址和图片引用", progress=True)
             raw_channels = self.exec("glowlink-aiproxy-pg", "sh", "-ec", PG_CMD +
                                      'exec psql -X -w -U "$POSTGRES_USER" -d "$POSTGRES_DB" '
                                      '-At -v ON_ERROR_STOP=1', stdin=CHANNEL_SQL)
@@ -2177,7 +2304,7 @@ print(JSON.stringify({references:ids.size,images:images}));
             "glowlink-mongo", "sh", "-ec", MONGO_SCRIPT_CLI,
             "mongo", self.config["new_mongo"], stdin=(
                 "var plan=" + json.dumps(payload, ensure_ascii=True) + ";\n" + script),
-            timeout=1800,
+            timeout=1800, operation="导入并核对账号和部门", progress=True,
         )
         if "MIGRATION_MEMBERS_OK" not in output.splitlines():
             fail("账号和部门事务未返回完成标记。请检查候选 MongoDB。")

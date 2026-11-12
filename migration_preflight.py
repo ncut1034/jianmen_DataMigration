@@ -98,8 +98,10 @@ def run(args, operation, *, cwd=None, stdin=None, timeout=90):
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 env=dict(os.environ, PWD=str(cwd)) if cwd else None,
                                 timeout=timeout, check=False)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise PreflightError(f"{operation} 失败（{type(exc).__name__}）") from None
+    except subprocess.TimeoutExpired:
+        raise PreflightError(f"{operation} 超时（{timeout} 秒）") from None
+    except OSError as exc:
+        raise PreflightError(f"{operation} 失败（{exc.strerror or type(exc).__name__}）") from None
     if result.returncode:
         # Compose and database errors may include connection strings or account data.
         raise PreflightError(f"{operation} 失败（退出码 {result.returncode}）")
