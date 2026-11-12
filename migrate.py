@@ -30,6 +30,7 @@ def main():
                         help="只读预检、交互式迁移或一键回滚")
     parser.add_argument("--legacy", type=Path, default=Path("/RAG"))
     parser.add_argument("--target", type=Path, default=Path("/opt/jianmen-deploy"))
+    parser.add_argument("--ruoyi-jar", type=Path, help="旧版若依实际启动的 JAR 路径")
     parser.add_argument("--skip-data", action="store_true", help="跳过旧版数据库盘点")
     parser.add_argument("--state-dir", type=Path, default=Path("/opt/jianmen-migration-state"),
                         help="冷备和迁移状态目录")
@@ -46,9 +47,10 @@ def main():
                 parser.error("迁移需要盘点源数据，验收端口必须在 1024 至 65535 之间")
             from migration_runtime import Migration
             Migration(legacy, target, args.state_dir.resolve(), args.preview_port,
-                      args.account_map_file, preview_host=args.preview_host).execute(args.command)
+                      args.account_map_file, preview_host=args.preview_host,
+                      ruoyi_jar=args.ruoyi_jar).execute(args.command)
             return 0
-        report = inspect(legacy, target, query_data=not args.skip_data)
+        report = inspect(legacy, target, query_data=not args.skip_data, ruoyi_jar=args.ruoyi_jar)
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 2 if report["needs_review"] else 0
     except (PreflightError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:

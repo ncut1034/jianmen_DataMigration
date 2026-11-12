@@ -99,12 +99,48 @@ def assert_local_docker():
     run(["docker", "version", "--format", "{{.Server.Version}}"], "连接本机 Docker")
 
 
-def path_checks(legacy, target):
+def ruoyi_processes(legacy, jar=None):
+    deploy_dir = (legacy / "ry").resolve()
+    processes = {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            cmd = (entry / "cmdline").read_bytes().split(b"\0")
+            if Path(os.fsdecode(cmd[0])).name != "java" or b"-jar" not in cmd:
+                continue
+            path = Path(os.fsdecode(cmd[cmd.index(b"-jar") + 1]))
+            if not path.is_absolute():
+                path = (entry / "cwd").resolve(strict=True) / path
+            parent = path.parent.resolve()
+            resolved = path.resolve()
+            if resolved == jar or parent == deploy_dir or deploy_dir in parent.parents:
+                processes[int(entry.name)] = resolved
+        except (FileNotFoundError, ProcessLookupError, IndexError, PermissionError):
+            continue
+    return processes
+
+
+def resolve_ruoyi_jar(legacy, configured=None):
+    if configured is None:
+        running = set(ruoyi_processes(legacy).values())
+        candidates = running or {path.resolve() for path in (legacy / "ry").glob("ruoyi-admin*.jar")
+                                 if path.is_file()}
+        if len(candidates) != 1:
+            raise PreflightError("无法唯一确定旧版若依 JAR，请用 --ruoyi-jar 指定实际启动的文件。")
+        configured = candidates.pop()
+    jar = configured.resolve()
+    if not jar.is_file() or not os.access(jar, os.R_OK):
+        raise PreflightError(f"若依 JAR 不存在或不可读：{jar}")
+    return jar
+
+
+def path_checks(legacy, target, ruoyi_jar=None):
     if legacy == target or legacy in target.parents or target in legacy.parents:
         raise PreflightError("新旧部署路径必须独立。")
     for path in (
         legacy / "docker-compose.yml", legacy / "config.json", legacy / "ry/docker-compose-mysql.yml",
-        legacy / "ry/ruoyi-admin.jar", *(target / name for name in TARGET_FILES),
+        *(target / name for name in TARGET_FILES),
     ):
         if not path.is_file() or not os.access(path, os.R_OK):
             raise PreflightError(f"文件不存在或不可读：{path}")
@@ -113,6 +149,7 @@ def path_checks(legacy, target):
             raise PreflightError(f"数据目录不存在或不可访问：{path}")
     if not isinstance(json.loads((legacy / "config.json").read_text(encoding="utf-8")), dict):
         raise PreflightError("旧版 config.json 必须包含 JSON 对象。")
+    return resolve_ruoyi_jar(legacy, ruoyi_jar)
 
 
 def validated_bind(service, mount_target, allowed_directory):
@@ -516,8 +553,8 @@ def validate_stage_template(compose, target):
     gateway_http_binding(compose)
 
 
-def inspect(legacy, target, *, query_data=True):
-    path_checks(legacy, target)
+def inspect(legacy, target, *, query_data=True, ruoyi_jar=None):
+    ruoyi_jar = path_checks(legacy, target, ruoyi_jar)
     assert_local_docker()
     old = compose_config(legacy / "docker-compose.yml")["services"]
     mysql_stack = compose_config(legacy / "ry/docker-compose-mysql.yml")["services"]
@@ -606,6 +643,7 @@ def inspect(legacy, target, *, query_data=True):
 
     return {
         "legacy": str(legacy), "target": str(target), "target_project": target_project,
+        "ruoyi_jar": str(ruoyi_jar),
         "source_units": {unit: unit_state(unit) for unit in SYSTEMD_UNITS},
         "source_containers": source_services, "source_bind_mounts": mounts,
         "target_data_exists": target_has_data, "target_initialized": target_initialized,

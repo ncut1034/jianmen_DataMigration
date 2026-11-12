@@ -25,7 +25,7 @@ from migration_preflight import (
     ACCOUNT_MAPPING_REVIEW, BRIDGE_IMAGES, LICENSE_STATUS_ROUTE, LOCALHOST, SYSTEMD_UNITS,
     PreflightError, assert_local_docker, compose_config, db_name, deployment_state, docker_rows,
     endpoint, gateway_endpoint, image_inventory, inspect, path_checks, read_initialized_target,
-    run, unit_state, user_limit_error, validate_stage_template,
+    resolve_ruoyi_jar, run, ruoyi_processes, unit_state, user_limit_error, validate_stage_template,
 )
 
 
@@ -308,33 +308,15 @@ def target_files(target):
                                   ".images", "nginx/nginx.conf.template")]
 
 
-def source_processes(legacy):
-    jar = (legacy / "ry/ruoyi-admin.jar").resolve()
-    active = []
-    for entry in Path("/proc").iterdir():
-        if not entry.name.isdigit():
-            continue
-        try:
-            cmd = (entry / "cmdline").read_bytes().split(b"\0")
-            if not cmd or Path(os.fsdecode(cmd[0])).name != "java" or b"-jar" not in cmd:
-                continue
-            jar_path = Path(os.fsdecode(cmd[cmd.index(b"-jar") + 1]))
-            if not jar_path.is_absolute():
-                jar_path = (entry / "cwd").resolve(strict=True) / jar_path
-            if jar_path.resolve() == jar:
-                active.append(int(entry.name))
-        except (FileNotFoundError, ProcessLookupError, IndexError, PermissionError):
-            continue
-    return active
-
-
-def capture_manual_ruoyi(legacy, unit):
-    processes = source_processes(legacy)
-    if not processes:
+def capture_manual_ruoyi(legacy, jar, unit):
+    processes = ruoyi_processes(legacy, jar)
+    if any(path != jar for path in processes.values()):
+        fail(f"运行中的若依 JAR 与选定路径不一致：{jar}。请核对 --ruoyi-jar。")
+    if not processes and unit["ActiveState"] != "active":
         return None
     if len(processes) != 1:
-        fail("同时检测到多个若依进程，请先确认应迁移的实例。")
-    pid = processes[0]
+        fail("无法唯一确认运行中的若依进程，请核对服务和 --ruoyi-jar。")
+    pid = next(iter(processes))
     if unit["ActiveState"] == "active":
         main_pid = run(["systemctl", "show", "-p", "MainPID", "--value",
                         "jianmen-admin.service"], "核对若依进程归属").strip()
@@ -428,7 +410,8 @@ def source_compose_args(path, project):
 
 
 class Migration:
-    def __init__(self, legacy, target, work, port, account_map_file=None, *, preview_host=None):
+    def __init__(self, legacy, target, work, port, account_map_file=None, *, preview_host=None,
+                 ruoyi_jar=None):
         self.legacy = legacy
         self.target = target
         self.work = work
@@ -437,6 +420,7 @@ class Migration:
         self.port = port if port is not None else DEFAULT_PREVIEW_PORT
         self.preview_host = preview_host or LOCALHOST
         self.account_map_file = account_map_file
+        self.ruoyi_jar = ruoyi_jar.resolve() if ruoyi_jar is not None else None
         self.ledger = work / "state.json"
         self.backup = work / "backup"
         self.target_seed_backup = work / "target-data.before"
@@ -487,14 +471,21 @@ class Migration:
                 str(self.legacy), str(self.target)
             ):
                 fail("此状态目录属于另一组部署路径。")
+            recorded_jar = self.state.get("ruoyi_jar")
+            if recorded_jar:
+                if self.ruoyi_jar is not None and str(self.ruoyi_jar) != recorded_jar:
+                    fail("本次迁移的若依 JAR 路径与状态记录不一致。")
+                self.ruoyi_jar = Path(recorded_jar)
+            self.ruoyi_jar = resolve_ruoyi_jar(self.legacy, self.ruoyi_jar)
         if command == "rollback":
             self.rollback()
         else:
-            path_checks(self.legacy, self.target)
+            if self.state is not None:
+                path_checks(self.legacy, self.target, self.ruoyi_jar)
             self.migrate()
 
     def initialize(self):
-        report = inspect(self.legacy, self.target)
+        report = inspect(self.legacy, self.target, ruoyi_jar=self.ruoyi_jar)
         blockers = [item for item in report["needs_review"] if item != ACCOUNT_MAPPING_REVIEW]
         if blockers:
             fail("预检需要处理：" + "；".join(blockers))
@@ -507,7 +498,8 @@ class Migration:
         if any(row["state"] not in ("running", "exited", "created")
                for group in old.values() for row in group.values()):
             fail("旧版存在暂停或重启中的容器。请先确认服务状态。")
-        manual_ruoyi = capture_manual_ruoyi(self.legacy, units["jianmen-admin.service"])
+        self.ruoyi_jar = Path(report["ruoyi_jar"])
+        manual_ruoyi = capture_manual_ruoyi(self.legacy, self.ruoyi_jar, units["jianmen-admin.service"])
         if not old["fastgpt"] or "mysql" not in old["mysql"]:
             fail("无法识别旧版 Compose 项目。请先启动并完成只读预检。")
         target_seed = directory_identity(self.target / "data")
@@ -545,6 +537,7 @@ class Migration:
         self.state = {
             "legacy": str(self.legacy), "target": str(self.target), "phase": "stopping",
             "units": units, "source": old, "source_mounts": report["source_bind_mounts"],
+            "ruoyi_jar": str(self.ruoyi_jar),
             "restart_policies": restart_policies(old),
             "manual_ruoyi": manual_ruoyi, "preview_port": self.port,
             "preview_host": self.preview_host, "target_project": report["target_project"],
@@ -614,13 +607,13 @@ class Migration:
         if units["jianmen-admin.service"]["LoadState"] == "loaded":
             run(["systemctl", "stop", "jianmen-admin.service"], "停止旧若依服务", timeout=180)
         manual = self.state["manual_ruoyi"]
-        processes = source_processes(self.legacy)
-        if manual and processes == [manual["pid"]]:
+        processes = ruoyi_processes(self.legacy, self.ruoyi_jar)
+        if manual and processes == {manual["pid"]: self.ruoyi_jar}:
             os.kill(manual["pid"], signal.SIGTERM)
             until = time.monotonic() + 90
-            while source_processes(self.legacy) and time.monotonic() < until:
+            while ruoyi_processes(self.legacy, self.ruoyi_jar) and time.monotonic() < until:
                 time.sleep(1)
-        if source_processes(self.legacy):
+        if ruoyi_processes(self.legacy, self.ruoyi_jar):
             fail("仍有旧若依进程在运行。")
         groups = self.state["source"]
         # Shut down frontends before stopping MongoDB, PG, object storage and Redis.
@@ -670,7 +663,7 @@ class Migration:
                     if any(root == source or root in source.parents or source in root.parents
                            for root in roots):
                         fail(f"仍有可写挂载覆盖旧版目录：{item['Name']}。")
-        if source_processes(self.legacy):
+        if ruoyi_processes(self.legacy, self.ruoyi_jar):
             fail("旧若依仍可能写入源数据，当前操作已停止。")
         for unit in SYSTEMD_UNITS:
             if unit_state(unit).get("ActiveState") not in ("inactive", "failed"):
@@ -876,6 +869,9 @@ class Migration:
             if details["ActiveState"] == "active":
                 run(["systemctl", "start", unit], f"启动旧服务 {unit}", timeout=240)
         self.restore_manual_ruoyi()
+        if self.state["units"]["jianmen-admin.service"]["ActiveState"] == "active":
+            capture_manual_ruoyi(self.legacy, self.ruoyi_jar,
+                                 self.state["units"]["jianmen-admin.service"])
         rows = docker_rows()
         existing = {row[0] for row in rows}
         for name, policy in self.state["restart_policies"].items():
@@ -948,7 +944,12 @@ class Migration:
 
     def restore_manual_ruoyi(self):
         manual = self.state["manual_ruoyi"]
-        if not manual or source_processes(self.legacy):
+        if not manual:
+            return
+        running = ruoyi_processes(self.legacy, self.ruoyi_jar)
+        if running:
+            if len(running) != 1 or next(iter(running.values())) != self.ruoyi_jar:
+                fail("回滚时检测到其他若依进程，请核对运行实例。")
             return
         mysql = self.state["source"]["mysql"]["mysql"]["container"]
         database = compose_config(self.legacy / "ry/docker-compose-mysql.yml")["services"]["mysql"]
@@ -976,7 +977,8 @@ class Migration:
                 preexec_fn=restore_identity,
             )
         time.sleep(5)
-        if process.poll() is not None or process.pid not in source_processes(self.legacy):
+        if (process.poll() is not None
+                or ruoyi_processes(self.legacy, self.ruoyi_jar).get(process.pid) != self.ruoyi_jar):
             fail("手工启动的若依未恢复，请查看 ruoyi-rollback.log。")
 
 

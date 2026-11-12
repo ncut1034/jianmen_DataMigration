@@ -18,7 +18,7 @@
 | 目录 | 默认位置 |
 | --- | --- |
 | 旧 剑门 部署 | `/RAG`，含 `docker-compose.yml`、`config.json`、`data/` |
-| 旧若依部署 | `/RAG/ry`，含 `ruoyi-admin.jar`、`docker-compose-mysql.yml`、`data/` |
+| 旧若依部署 | `/RAG/ry`，含若依 JAR、`docker-compose-mysql.yml`、`data/` |
 | 新版部署 | `/opt/jianmen-deploy` |
 | 冷备、状态和验收报告 | `/opt/jianmen-migration-state` |
 
@@ -77,6 +77,8 @@ sudo python3 migrate.py inspect
 ```
 
 预检不修改业务数据。检查输出的 `needs_review`、授权席位、源数据盘点、镜像和磁盘。预检通过退出码为 `0`，有待处理项为 `2`，命令执行失败为 `1`。`operator_confirmations` 中的重名提示会在迁移时再次确认后缀规则。若仍有无法映射的账号，按旧用户 ID 指定新账号后重试。
+
+脚本优先识别旧版 `ry/` 下正在运行的若依 JAR。若依未运行时，可识别目录中唯一的 `ruoyi-admin*.jar`。有多个候选或使用其他路径时，在预检和迁移命令中传入 `--ruoyi-jar /实际路径/应用.jar`。重试和回滚会读取状态记录中的已选路径。
 
 ```json
 {
