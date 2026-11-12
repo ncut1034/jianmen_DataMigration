@@ -55,11 +55,15 @@ def main():
     parser.add_argument("--preview-port", type=int, help="隔离验收端口，首次运行默认 18080")
     parser.add_argument("--account-map-file", type=Path, help="按旧用户 ID 指定新账号的 JSON 文件")
     parser.add_argument("--model-map-file", type=Path, help="旧知识库嵌入模型名到新版模型名的 JSON 文件")
+    parser.add_argument("--retain-disabled-embedding", action="append", metavar="模型名",
+                        help="保留旧版已停用的同名嵌入模型，可重复指定")
     parser.add_argument("--legacy-origin", type=legacy_origin, action="append",
                         help="额外识别的旧版 HTTP(S) 地址，可重复传入")
     args = parser.parse_args()
     if args.legacy_origin and args.command != "migrate":
         parser.error("--legacy-origin 仅用于 migrate 的切换前体检")
+    if args.retain_disabled_embedding and args.command != "migrate":
+        parser.error("--retain-disabled-embedding 仅用于 migrate")
     if args.preview_port is not None and not 1024 <= args.preview_port <= 65535:
         parser.error("验收端口必须在 1024 至 65535 之间")
     if args.command != "inspect" and args.skip_data:
@@ -73,7 +77,8 @@ def main():
             Migration(legacy, target, work, args.preview_port,
                       args.account_map_file, preview_host=args.preview_host,
                       ruoyi_jar=args.ruoyi_jar, model_aliases=model_aliases,
-                      legacy_origins=args.legacy_origin).execute(args.command)
+                      legacy_origins=args.legacy_origin,
+                      retained_embeddings=args.retain_disabled_embedding).execute(args.command)
             return 0
         report = inspect_migration(
             legacy, target, work=work, port=args.preview_port or DEFAULT_PREVIEW_PORT,

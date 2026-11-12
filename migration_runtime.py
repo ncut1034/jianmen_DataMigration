@@ -620,7 +620,7 @@ def inspect_migration(legacy, target, *, work=DEFAULT_STATE_DIR, port=DEFAULT_PR
 
 class Migration:
     def __init__(self, legacy, target, work, port, account_map_file=None, *, preview_host=None,
-                 ruoyi_jar=None, model_aliases=None, legacy_origins=None):
+                 ruoyi_jar=None, model_aliases=None, legacy_origins=None, retained_embeddings=None):
         self.legacy = legacy
         self.target = target
         self.work = work
@@ -632,6 +632,7 @@ class Migration:
         self.ruoyi_jar = ruoyi_jar.resolve() if ruoyi_jar is not None else None
         self.model_aliases = model_aliases
         self.legacy_origins = legacy_origins
+        self.retained_embeddings = sorted(set(retained_embeddings)) if retained_embeddings else None
         self.ledger = work / "state.json"
         self.backup = work / "backup"
         self.target_seed_backup = work / "target-data.before"
@@ -699,6 +700,12 @@ class Migration:
                     if self.state["phase"] not in ("stopping", "frozen", "validation_pending") or self.state["cutover_started"]:
                         fail("本次候选已完成验证或已切换，模型映射不能再修改。")
                     self.update(model_aliases=self.model_aliases)
+                if self.retained_embeddings is not None and self.retained_embeddings != self.state.get(
+                    "retained_embeddings", []
+                ):
+                    if self.state["phase"] not in ("stopping", "frozen", "validation_pending") or self.state["cutover_started"]:
+                        fail("本次候选已完成验证或已切换，停用嵌入模型的保留设置不能再修改。")
+                    self.update(retained_embeddings=self.retained_embeddings)
                 if self.legacy_origins is not None and not self.state["cutover_started"]:
                     self.update(legacy_origins=self.legacy_origins)
             self.migrate()
@@ -751,6 +758,7 @@ class Migration:
             "target_seed": target_seed,
             "account_overrides": overrides, "account_auto_suffix": auto_suffix,
             "model_aliases": self.model_aliases or {},
+            "retained_embeddings": self.retained_embeddings or [],
             "legacy_origins": self.legacy_origins or [],
             "source_files": capture_files(source_files(self.legacy)),
             "target_files": capture_files(target_files(self.target)),
@@ -1830,15 +1838,16 @@ print(JSON.stringify(totals));
             candidate = self.resource_state("glowlink-mongo", self.config["new_mongo"])
             self.check_resource_identity(baseline, candidate)
             aliases = migration.state.get("model_aliases", {})
+            retained = self.check_retained_embeddings(migration.state.get("retained_embeddings", []))
             applied = migration.state["applied_model_aliases"]
             if applied != aliases:
                 catalog_ready = self.model_catalog_ready(baseline)
-                self.validate_vector_models(baseline, aliases, bind=True)
+                self.validate_vector_models(baseline, aliases, bind=True, retained=retained)
                 if applied is None and catalog_ready:
                     result = self.dry_and_apply("4163/backfillModelReferences")
                     self.report_model_backfill(result)
                 migration.update(applied_model_aliases=aliases)
-            self.validate_vector_models(baseline, aliases)
+            self.validate_vector_models(baseline, aliases, retained=retained)
             self.validate_resources(baseline)
             migration.update(phase="accounts_pending")
         self.wait("源 MySQL 副本", lambda: self.exec(
@@ -1980,7 +1989,21 @@ print(JSON.stringify(db.resource_permissions.countDocuments(sharedFilter)));
         if any(stats["conflicts"] for stats in report.values()):
             fail(f"模型回填出现写入冲突。请检查 {path}。")
 
-    def validate_vector_models(self, baseline, aliases, *, bind=False):
+    def check_retained_embeddings(self, requested):
+        if not requested:
+            return set()
+        names = self.mongo("source-mongo", self.config["old_mongo"], """
+const disabled = db.system_models.find(
+    {'metadata.type':'embedding','metadata.isActive':false}, {model:1}
+).map(row => row.model);
+print(JSON.stringify(disabled));
+""", operation="核对旧版已停用的嵌入模型")
+        unknown = set(requested) - set(names)
+        if unknown:
+            fail("旧版没有明确停用的同名嵌入模型：" + "、".join(sorted(unknown)) + "。")
+        return set(requested)
+
+    def validate_vector_models(self, baseline, aliases, *, bind=False, retained=()):
         mongo = "glowlink-mongo"
         database = self.config["new_mongo"]
         inventory = self.mongo(mongo, database, """
@@ -1994,7 +2017,8 @@ const datasets = db.datasets.find({type:{$ne:'folder'}}, {vectorModel:1,vectorMo
 print(JSON.stringify({models,datasets}));
 """, timeout=1800)
         path = self.path / "vector-models.json"
-        rows = vector_model_rows(baseline["vectorModels"], inventory, aliases, verify_binding=not bind)
+        rows = vector_model_rows(baseline["vectorModels"], inventory, aliases, verify_binding=not bind,
+                                 retained=retained)
         used = {row["oldModel"] for row in rows}
         report = {"stage": "plan" if bind else "verify", "rows": rows,
                   "unusedAliases": sorted(aliases.keys() - used)}
@@ -2031,6 +2055,9 @@ try {
                     fail(f"知识库嵌入模型绑定未完成，请检查 {path}。")
             return
         self.probe_mapped_embeddings(report, path)
+        disabled = sum(row["retainedDisabled"] for row in rows)
+        if disabled:
+            print(f"按显式配置保留 {disabled} 个知识库的原停用模型。检索仍需可用模型渠道。", flush=True)
         print(f"已校验 {len(rows)} 个知识库的嵌入模型绑定。报告：{path}", flush=True)
 
     def probe_mapped_embeddings(self, report, path):
@@ -2396,7 +2423,7 @@ print(JSON.stringify(rows.length));
             fail("未能校验新版数据密钥更新。")
 
 
-def vector_model_rows(expected, inventory, aliases, *, verify_binding):
+def vector_model_rows(expected, inventory, aliases, *, verify_binding, retained=()):
     models_by_name = defaultdict(list)
     for model in inventory["models"]:
         models_by_name[model.get("name")].append(model)
@@ -2412,6 +2439,7 @@ def vector_model_rows(expected, inventory, aliases, *, verify_binding):
         dataset = datasets.get(dataset_id)
         current_id = dataset["modelId"] if dataset else None
         current = models_by_id.get(current_id, {})
+        retained_disabled = name == old_name and old_name in retained and model.get("active") is False
         issue = None
         if not isinstance(dataset_id, str) or not re.fullmatch(r"[a-f0-9]{24}", dataset_id):
             issue = "invalid_dataset_id"
@@ -2425,7 +2453,7 @@ def vector_model_rows(expected, inventory, aliases, *, verify_binding):
             issue = "ambiguous_model_name"
         elif model["type"] != "embedding":
             issue = "wrong_model_type"
-        elif not model["active"]:
+        elif not model["active"] and not retained_disabled:
             issue = "disabled_model"
         elif verify_binding and current_id != model["id"]:
             issue = "unexpected_binding"
@@ -2435,7 +2463,8 @@ def vector_model_rows(expected, inventory, aliases, *, verify_binding):
             "expectedModel": name, "expectedModelId": model.get("id"),
             "expectedType": model.get("type"), "expectedActive": model.get("active"),
             "currentModelId": current_id, "currentModel": current.get("name"),
-            "currentType": current.get("type"), "currentActive": current.get("active"), "issue": issue,
+            "currentType": current.get("type"), "currentActive": current.get("active"),
+            "retainedDisabled": retained_disabled and issue is None, "issue": issue,
         })
     return rows
 
