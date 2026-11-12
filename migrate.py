@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Migration from Jianmen 4.11.1 to Glowlink 4.16.2."""
+
+import argparse
+from ipaddress import IPv4Address
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+from migration_preflight import PreflightError, inspect
+
+
+def preview_ip(value):
+    try:
+        address = IPv4Address(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("请指定部署服务器上的单个 IPv4 地址") from None
+    if address.is_unspecified or address.is_multicast or address.is_reserved:
+        raise argparse.ArgumentTypeError("请指定本机回环地址或服务器的局域网 IPv4 地址")
+    return str(address)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="迁移前先用新版 run.sh up 启动并激活 4.16.2，保持旧版运行。新版仅做初始化和激活。",
+    )
+    parser.add_argument("command", choices=["inspect", "migrate", "rollback"],
+                        help="只读预检、交互式迁移或一键回滚")
+    parser.add_argument("--legacy", type=Path, default=Path("/RAG"))
+    parser.add_argument("--target", type=Path, default=Path("/opt/jianmen-deploy"))
+    parser.add_argument("--skip-data", action="store_true", help="跳过旧版数据库盘点")
+    parser.add_argument("--state-dir", type=Path, default=Path("/opt/jianmen-migration-state"),
+                        help="冷备和迁移状态目录")
+    parser.add_argument("--preview-host", type=preview_ip,
+                        help="候选验收绑定的本机 IPv4 地址，首次运行默认 127.0.0.1")
+    parser.add_argument("--preview-port", type=int, help="隔离验收端口，首次运行默认 18080")
+    parser.add_argument("--account-map-file", type=Path, help="按旧用户 ID 指定新账号的 JSON 文件")
+    args = parser.parse_args()
+    try:
+        legacy, target = args.legacy.resolve(), args.target.resolve()
+        if args.command != "inspect":
+            if args.skip_data or (args.preview_port is not None and
+                                  not 1024 <= args.preview_port <= 65535):
+                parser.error("迁移需要盘点源数据，验收端口必须在 1024 至 65535 之间")
+            from migration_runtime import Migration
+            Migration(legacy, target, args.state_dir.resolve(), args.preview_port,
+                      args.account_map_file, preview_host=args.preview_host).execute(args.command)
+            return 0
+        report = inspect(legacy, target, query_data=not args.skip_data)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 2 if report["needs_review"] else 0
+    except (PreflightError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
+        detail = str(exc) if isinstance(exc, PreflightError) else type(exc).__name__
+        print(f"{args.command} 失败：{detail}", file=sys.stderr)
+        if args.command == "migrate":
+            print(f"如已停机，使用相同路径参数执行 rollback 或核实后重试 migrate。"
+                  f" 状态目录：{args.state_dir}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print(f"已中断。状态目录：{args.state_dir}。请用相同参数继续原命令；"
+              "如需恢复旧服务，可执行 rollback。", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

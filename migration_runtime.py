@@ -1,0 +1,1924 @@
+"""Interactive offline migration orchestration for the supported Jianmen release."""
+
+import csv
+from collections import defaultdict
+import fcntl
+import getpass
+import hashlib
+from ipaddress import IPv4Address
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import termios
+import time
+import urllib.error
+import urllib.parse
+import warnings
+
+from migration_preflight import (
+    ACCOUNT_MAPPING_REVIEW, BRIDGE_IMAGES, LICENSE_STATUS_ROUTE, LOCALHOST, SYSTEMD_UNITS,
+    PreflightError, assert_local_docker, compose_config, db_name, deployment_state, docker_rows,
+    endpoint, gateway_endpoint, image_inventory, inspect, path_checks, read_initialized_target,
+    run, unit_state, user_limit_error, validate_stage_template,
+)
+
+
+EARLY_COMMUNITY = ("initv4132", "initv4141", "initv4143", "initv4144",
+                   "initv4145", "initv41451", "initv4147")
+DEFAULT_PREVIEW_PORT = 18080
+DEFAULT_INITIAL_PASSWORD = "Jianmen2026"
+INITIAL_PASSWORD_SPECIALS = """!"#$%&'()*+,-./:;<=>?@[]^_`{|}~"""
+PG_CMD = 'export PGPASSWORD="$POSTGRES_PASSWORD"; '
+VECTOR_CHECK_SQL = """
+SELECT count(*), md5(string_agg(row_hash, '' ORDER BY id))
+FROM (
+    SELECT id, (row_number() OVER (ORDER BY id) - 1) / 10000 AS batch,
+           md5(json_build_array(id, team_id, dataset_id, collection_id, vector::text)::text) AS row_hash
+    FROM public.modeldata
+) AS rows
+GROUP BY batch ORDER BY batch
+"""
+LEGACY_WORKFLOW_CONFIG_JS = r"""
+const legacyTypes = new Set(['userGuide', 'pluginConfig']);
+const inputFields = {
+    variables: 'variables', questionGuide: 'questionGuide', tts: 'ttsConfig',
+    whisper: 'whisperConfig', scheduleTrigger: 'scheduledTriggerConfig',
+    chatInputGuide: 'chatInputGuide', autoExecute: 'autoExecute', instruction: 'instruction'
+};
+const read = (document, path) => path.split('.').reduce((value, key) => value && value[key], document);
+const isMissing = value => value === null || value === undefined;
+const isObject = value => value && typeof value === 'object' && !Array.isArray(value);
+const asQuestionGuide = value => typeof value === 'boolean'
+    ? {open: value, customPrompt: ''} : value;
+const stats = {documents: 0, nodes: 0, edges: 0, written: 0, issues: []};
+for (const [collection, fields, prefix] of [
+    ['apps', ['modules'], ''], ['app_versions', ['nodes'], ''],
+    ['app_templates', ['nodes', 'modules'], 'workflow.']
+]) {
+    const documents = db.getCollection(collection);
+    const query = {$or: fields.map(field => ({
+        [prefix + field + '.flowNodeType']: {$in: Array.from(legacyTypes)}
+    }))};
+    documents.find(query).forEach(document => {
+        try {
+            const chatPath = prefix + 'chatConfig';
+            const edgesPath = prefix + 'edges';
+            const originalChat = read(document, chatPath);
+            const originalEdges = read(document, edgesPath);
+            if ((!isMissing(originalChat) && !isObject(originalChat)) ||
+                (!isMissing(originalEdges) && !Array.isArray(originalEdges))) {
+                throw Error('invalid config or edges');
+            }
+            const chat = Object.assign({}, originalChat || {});
+            if (typeof chat.questionGuide === 'boolean') {
+                chat.questionGuide = asQuestionGuide(chat.questionGuide);
+            }
+            const removed = new Set();
+            const updates = {};
+            let documentNodes = 0;
+            for (const field of fields) {
+                const nodesPath = prefix + field;
+                const nodes = read(document, nodesPath);
+                if (!Array.isArray(nodes)) continue;
+                const old = nodes.filter(node => node && legacyTypes.has(node.flowNodeType));
+                if (!old.length) continue;
+                const nodeInputs = {};
+                for (const node of old) {
+                    if (nodeInputs[node.flowNodeType] || !node.nodeId || !Array.isArray(node.inputs)) {
+                        throw Error('ambiguous or malformed config node');
+                    }
+                    const values = Object.create(null);
+                    nodeInputs[node.flowNodeType] = values;
+                    for (const input of node.inputs) {
+                        if (!input || isMissing(input.value)) continue;
+                        const key = input.key;
+                        const known = Object.prototype.hasOwnProperty.call(inputFields, key)
+                            || key === 'welcomeText' || key === 'welcomeQuestions';
+                        if (!known || (node.flowNodeType === 'pluginConfig' && key !== 'instruction')) {
+                            throw Error('unsupported config input');
+                        }
+                        if (Object.prototype.hasOwnProperty.call(values, key)) {
+                            throw Error('duplicate config input');
+                        }
+                        values[key] = input.value;
+                    }
+                    removed.add(node.nodeId);
+                }
+                const guide = nodeInputs.userGuide || {};
+                const plugin = nodeInputs.pluginConfig || {};
+                const welcome = Object.assign({}, chat.welcomeConfig || {});
+                if (isMissing(welcome.welcomeText)) {
+                    welcome.welcomeText = isMissing(chat.welcomeText) ? guide.welcomeText : chat.welcomeText;
+                }
+                if (isMissing(welcome.welcomeQuestions)) welcome.welcomeQuestions = guide.welcomeQuestions;
+                if (!isMissing(welcome.welcomeText) || !isMissing(welcome.welcomeQuestions)) {
+                    if (isMissing(welcome.welcomeText)) delete welcome.welcomeText;
+                    if (isMissing(welcome.welcomeQuestions)) delete welcome.welcomeQuestions;
+                    chat.welcomeConfig = welcome;
+                    if (!isMissing(welcome.welcomeText)) chat.welcomeText = welcome.welcomeText;
+                }
+                for (const [inputKey, chatKey] of Object.entries(inputFields)) {
+                    if (!isMissing(chat[chatKey])) continue;
+                    let value = guide[inputKey];
+                    if (inputKey === 'instruction' && isMissing(value)) value = plugin.instruction;
+                    if (isMissing(value)) continue;
+                    if (inputKey === 'questionGuide') value = asQuestionGuide(value);
+                    if (inputKey === 'variables') {
+                        if (!Array.isArray(value) || !value.every(isObject)) {
+                            throw Error('invalid variable settings');
+                        }
+                        value = value.map(item => Object.assign({}, item, {
+                            description: isMissing(item.description) ? '' : item.description
+                        }));
+                    }
+                    chat[chatKey] = value;
+                }
+                documentNodes += old.length;
+                updates[nodesPath] = nodes.filter(node => !node || !legacyTypes.has(node.flowNodeType));
+            }
+            if (!documentNodes) return;
+            updates[chatPath] = chat;
+            if (Array.isArray(originalEdges)) {
+                updates[edgesPath] = originalEdges.filter(edge =>
+                    !edge || (!removed.has(edge.source) && !removed.has(edge.target)));
+                stats.edges += originalEdges.length - updates[edgesPath].length;
+            }
+            stats.documents++;
+            stats.nodes += documentNodes;
+            if (apply) {
+                const result = documents.updateOne({_id: document._id}, {$set: updates});
+                if (result.modifiedCount !== 1) throw Error('workflow config update did not apply');
+                stats.written++;
+            }
+        } catch (error) {
+            stats.issues.push({collection: collection, id: String(document._id), reason: error.message});
+        }
+    });
+}
+print(JSON.stringify(stats));
+"""
+MONGO_CLI = (
+    'mongo --quiet -u "$MONGO_INITDB_ROOT_USERNAME" '
+    '-p "$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase admin "$1"'
+)
+MONGO_SCRIPT_CLI = (
+    'script=$(mktemp); trap \'rm -- "$script"\' 0; cat > "$script"; '
+    + MONGO_CLI + ' "$script"'
+)
+MYSQL_CLI = (
+    'export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; exec mysql -uroot '
+    '--default-character-set=utf8mb4 --batch --raw --skip-column-names --database="$1"'
+)
+# Match the RuoYi built-in super administrator exclusion in mysql_aggregate.
+ACCOUNT_SQL = """
+SET SESSION TRANSACTION READ ONLY;
+START TRANSACTION WITH CONSISTENT SNAPSHOT;
+SELECT JSON_OBJECT('kind','dept','id',CAST(dept_id AS CHAR),'parent',CAST(parent_id AS CHAR),
+                   'name',dept_name,'order',order_num)
+FROM sys_dept WHERE status='0' AND del_flag='0' ORDER BY order_num,dept_id;
+SELECT JSON_OBJECT('kind','user','id',CAST(user_id AS CHAR),'dept',CAST(dept_id AS CHAR),
+                   'login',login_name,'name',user_name,'status',status,
+                   'email',email,'phone',phonenumber)
+FROM sys_user WHERE user_id<>1 AND del_flag='0' AND status IN ('0','1') ORDER BY user_id;
+ROLLBACK;
+"""
+
+
+def fail(message):
+    raise PreflightError(message)
+
+
+def dataset_file_reference_js(**parameters):
+    declarations = [f"const {key}={json.dumps(value)};" for key, value in parameters.items()]
+    return "\n".join(declarations + [Path(__file__).with_name("dataset_file_refs.js").read_text()])
+
+
+class MigrationPaused(Exception):
+    """The operator deferred a decision or closed the terminal input."""
+
+
+def discard_pending_input():
+    if os.isatty(0):
+        termios.tcflush(0, termios.TCIFLUSH)
+
+
+def confirm(label, message, *, default_continue=True):
+    prompt = (f"[回车/1 {label}，2 暂停] " if default_continue
+              else f"[1 {label}，2 暂停，回车继续等待] ")
+    discard_pending_input()
+    print("\n" + message, flush=True)
+    while True:
+        try:
+            response = input(prompt).strip()
+        except EOFError:
+            raise MigrationPaused from None
+        if response in ("1", label) or (not response and default_continue):
+            print(f"已确认{label}。", flush=True)
+            return
+        if response in ("2", "暂停"):
+            raise MigrationPaused
+        discard_pending_input()
+        if response:
+            print("请输入 1 或 2。", flush=True)
+
+
+def valid_initial_password(value):
+    return (8 <= len(value) <= 15
+            and re.search(r"[A-Z]", value) is not None
+            and re.search(r"[a-z]", value) is not None
+            and re.search(r"[0-9]", value) is not None
+            and all(re.fullmatch(r"[A-Za-z0-9]", char) or char in INITIAL_PASSWORD_SPECIALS
+                    for char in value))
+
+
+def read_initial_password():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            while True:
+                discard_pending_input()
+                value = getpass.getpass("请输入迁移账号统一初始密码（回车采用 Jianmen2026）：")
+                if not value:
+                    return DEFAULT_INITIAL_PASSWORD
+                if not valid_initial_password(value):
+                    print("密码须为 8～15 位，包含大写、小写英文字母及数字。"
+                          f"可选符号为 {INITIAL_PASSWORD_SPECIALS}。", flush=True)
+                    continue
+                repeated = ""
+                while not repeated:
+                    discard_pending_input()
+                    repeated = getpass.getpass("请再次输入统一初始密码（回车继续等待）：")
+                if repeated == value:
+                    return value
+                print("两次密码输入不一致，请重试。", flush=True)
+        except EOFError:
+            raise MigrationPaused from None
+        except getpass.GetPassWarning:
+            fail("需要支持隐藏输入的交互式终端来选择初始密码。")
+
+
+def save_json(path, value):
+    temporary = path.with_name(path.name + ".tmp")
+    with temporary.open("w", encoding="utf-8") as out:
+        json.dump(value, out, ensure_ascii=False, indent=2)
+        out.write("\n")
+        out.flush()
+        os.fsync(out.fileno())
+    temporary.replace(path)
+    sync_dir(path.parent)
+
+
+def sync_dir(path):
+    fd = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def load_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def capture_files(paths):
+    return {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths
+            if path.is_file()}
+
+
+def directory_identity(path):
+    if path.is_symlink() or not path.is_dir():
+        fail(f"无法核对原始数据目录：{path}。")
+    stat = path.stat()
+    return [stat.st_dev, stat.st_ino]
+
+
+def source_files(legacy):
+    return [legacy / f for f in ("docker-compose.yml", "config.json", ".env",
+                                  "ry/docker-compose-mysql.yml", "ry/.env")]
+
+
+def target_files(target):
+    return [target / f for f in ("docker-compose.yml", ".env", "run.sh",
+                                  ".images", "nginx/nginx.conf.template")]
+
+
+def source_processes(legacy):
+    jar = (legacy / "ry/ruoyi-admin.jar").resolve()
+    active = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            cmd = (entry / "cmdline").read_bytes().split(b"\0")
+            if not cmd or Path(os.fsdecode(cmd[0])).name != "java" or b"-jar" not in cmd:
+                continue
+            jar_path = Path(os.fsdecode(cmd[cmd.index(b"-jar") + 1]))
+            if not jar_path.is_absolute():
+                jar_path = (entry / "cwd").resolve(strict=True) / jar_path
+            if jar_path.resolve() == jar:
+                active.append(int(entry.name))
+        except (FileNotFoundError, ProcessLookupError, IndexError, PermissionError):
+            continue
+    return active
+
+
+def capture_manual_ruoyi(legacy, unit):
+    processes = source_processes(legacy)
+    if not processes:
+        return None
+    if len(processes) != 1:
+        fail("同时检测到多个若依进程，请先确认应迁移的实例。")
+    pid = processes[0]
+    if unit["ActiveState"] == "active":
+        main_pid = run(["systemctl", "show", "-p", "MainPID", "--value",
+                        "jianmen-admin.service"], "核对若依进程归属").strip()
+        if main_pid != str(pid):
+            fail("若依进程和 systemd MainPID 不一致。")
+        return None
+    proc = Path("/proc") / str(pid)
+    status = dict(line.split(":", 1) for line in (proc / "status").read_text().splitlines())
+    uids = {int(value) for value in status["Uid"].split()}
+    gids = {int(value) for value in status["Gid"].split()}
+    if len(uids) != 1 or len(gids) != 1:
+        fail("手工启动的若依使用了复杂用户身份，请先通过 systemd 接管。")
+    uid, gid = uids.pop(), gids.pop()
+    if uid and int(status["CapEff"].strip(), 16):
+        fail("手工启动的若依依赖额外 Linux capability，请先通过 systemd 接管。")
+    environment = (proc / "environ").read_bytes().split(b"\0")
+    return {
+        "pid": pid, "argv": [os.fsdecode(x) for x in (proc / "cmdline").read_bytes().split(b"\0") if x],
+        "cwd": str((proc / "cwd").resolve(strict=True)),
+        "exe": str((proc / "exe").resolve(strict=True)),
+        "env": dict(os.fsdecode(x).split("=", 1) for x in environment if b"=" in x),
+        "uid": uid, "gid": gid, "groups": [int(x) for x in status["Groups"].split()],
+    }
+
+
+def snapshot_copy(source, dest):
+    dest.mkdir(parents=True, exist_ok=True)
+    run(["rsync", "-aHAXS", "--numeric-ids", "--", str(source) + "/", str(dest) + "/"],
+        f"复制 {source}", timeout=14400)
+
+
+def verify_copy(source, dest):
+    diff = run(["rsync", "-aHAXSci", "--numeric-ids", "--delete", "--dry-run", "--",
+                str(source) + "/", str(dest) + "/"], f"校验 {dest}", timeout=14400)
+    if diff.strip():
+        fail(f"副本与已冻结的源数据不一致：{dest}。")
+
+
+def container_stop(names, *, storage=True):
+    if not names:
+        return
+    grace = "120" if storage else "30"
+    run(["docker", "stop", "--time", grace, *names], "停止已识别的容器", timeout=600)
+    states = json.loads(run(["docker", "inspect", *names], "核对容器退出状态"))
+    for item in states:
+        state = item["State"]
+        if state["Running"] or (storage and (state["OOMKilled"] or state["ExitCode"] == 137)):
+            fail(f"容器 {item['Name']} 未正常关闭。请检查后执行回滚，重新生成一致性备份。")
+
+
+def stop_mongo(container):
+    # The supplied Mongo entrypoint starts mongod under a shell. Request
+    # shutdown from MongoDB so its journal is flushed before copying the bind mount.
+    subprocess.run(
+        ["docker", "exec", container, "sh", "-ec", MONGO_CLI + ' --eval "$2"',
+         "mongo", "admin", "db.adminCommand({shutdown:1,timeoutSecs:60})"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90, check=False,
+    )
+    until = time.monotonic() + 90
+    while time.monotonic() < until:
+        state = json.loads(run(["docker", "inspect", "--format", "{{json .State}}", container],
+                               "检查 MongoDB 关停状态"))
+        if not state["Running"]:
+            if state["OOMKilled"] or state["ExitCode"] != 0:
+                fail("MongoDB 未正常关停，请检查容器日志。")
+            return
+        time.sleep(2)
+    fail("MongoDB 未在预期时间内完成安全关停。")
+
+
+def restart_policies(groups):
+    containers = [row["container"] for group in groups.values() for row in group.values()]
+    inspections = json.loads(run(["docker", "inspect", *containers], "记录旧版容器自启策略"))
+    return {item["Name"].lstrip("/"): item["HostConfig"]["RestartPolicy"] for item in inspections}
+
+
+def source_compose_args(path, project):
+    return ["docker", "compose", "--project-directory", str(path.parent), "-f", str(path),
+            "-p", project]
+
+
+class Migration:
+    def __init__(self, legacy, target, work, port, account_map_file=None, *, preview_host=None):
+        self.legacy = legacy
+        self.target = target
+        self.work = work
+        self.requested_port = port
+        self.requested_host = preview_host
+        self.port = port if port is not None else DEFAULT_PREVIEW_PORT
+        self.preview_host = preview_host or LOCALHOST
+        self.account_map_file = account_map_file
+        self.ledger = work / "state.json"
+        self.backup = work / "backup"
+        self.target_seed_backup = work / "target-data.before"
+        self.target_activation = work / "target-activation.json"
+        self.state = None
+
+    def update(self, **fields):
+        self.state.update(fields)
+        save_json(self.ledger, self.state)
+
+    def execute(self, command):
+        if os.geteuid():
+            fail("迁移和回滚需要 root。请使用 sudo 运行。")
+        if not os.isatty(0):
+            fail("迁移和回滚要求交互式终端。")
+        if any(base == self.work or base in self.work.parents or self.work in base.parents
+               for base in (self.legacy, self.target)):
+            fail("迁移状态目录必须独立于新旧部署目录。")
+        self.work.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if self.work.stat().st_uid != 0 or self.work.stat().st_mode & 0o077:
+            fail("迁移状态目录必须属于 root，权限为 0700。")
+        os.umask(0o077)
+        with (self.work / "lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                fail("已有进程正在使用此迁移状态目录。")
+            # Also serialize jobs using different state directories on the same host.
+            with Path("/run/jianmen-migration.lock").open("a") as host_lock:
+                try:
+                    fcntl.flock(host_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    fail("本机已有迁移或回滚正在运行。")
+                try:
+                    self.run_locked(command)
+                except MigrationPaused:
+                    if self.state is None:
+                        print("已暂停。重新执行同一命令可从预检开始。", flush=True)
+                    else:
+                        print(f"已暂停。请用相同参数重新执行 {command}。状态目录：{self.work}",
+                              flush=True)
+
+    def run_locked(self, command):
+        assert_local_docker()
+        if self.ledger.exists():
+            self.state = load_json(self.ledger)
+            if (self.state.get("legacy"), self.state.get("target")) != (
+                str(self.legacy), str(self.target)
+            ):
+                fail("此状态目录属于另一组部署路径。")
+        if command == "rollback":
+            self.rollback()
+        else:
+            path_checks(self.legacy, self.target)
+            self.migrate()
+
+    def initialize(self):
+        report = inspect(self.legacy, self.target)
+        blockers = [item for item in report["needs_review"] if item != ACCOUNT_MAPPING_REVIEW]
+        if blockers:
+            fail("预检需要处理：" + "；".join(blockers))
+        old = report["source_containers"]
+        units = report["source_units"]
+        if any(details["UnitFileState"] not in ("enabled", "enabled-runtime", "disabled", "")
+               or details["ActiveState"] not in ("active", "inactive", "failed")
+               for details in units.values()):
+            fail("旧版 systemd 状态超出支持范围。请先处理服务状态。")
+        if any(row["state"] not in ("running", "exited", "created")
+               for group in old.values() for row in group.values()):
+            fail("旧版存在暂停或重启中的容器。请先确认服务状态。")
+        manual_ruoyi = capture_manual_ruoyi(self.legacy, units["jianmen-admin.service"])
+        if not old["fastgpt"] or "mysql" not in old["mysql"]:
+            fail("无法识别旧版 Compose 项目。请先启动并完成只读预检。")
+        target_seed = directory_identity(self.target / "data")
+        if self.work.stat().st_dev != target_seed[0] or self.target.stat().st_dev != target_seed[0]:
+            fail("状态目录必须与新版部署在同一文件系统，以便切换时原子移动数据目录。")
+        if self.target_seed_backup.exists() or self.target_seed_backup.is_symlink():
+            fail("状态目录已保存另一份新版初始数据，请使用新的状态目录。")
+        bytes_to_copy = sum(report["source_data_allocated_bytes"].values())
+        if shutil.disk_usage(self.work).free < bytes_to_copy * 4 + 1024 ** 3:
+            fail("可用空间不足以保存冷备、源副本及新版候选数据。")
+        check_preview_ports(self.port, self.preview_host)
+        overrides = load_json(self.account_map_file) if self.account_map_file else {}
+        if not isinstance(overrides, dict) or not all(isinstance(value, str) for value in overrides.values()):
+            fail("账号映射文件必须是旧用户 ID 到新账号字符串的 JSON 对象。")
+        auto_suffix = bool(report["ruoyi_counts"]["conflicting_target_logins"])
+        if auto_suffix and not overrides:
+            confirm("后缀", "发现目标账号重名。保留原带字母账号，冲突数字账号均追加 _旧用户ID。"
+                    "如需自定义映射，选 2 暂停，再用 --account-map-file 指定映射。")
+        mysql = old["mysql"]["mysql"]["container"]
+        database = compose_config(self.legacy / "ry/docker-compose-mysql.yml")["services"]["mysql"]
+        database = database.get("environment", {}).get("MYSQL_DATABASE") or "ry"
+        text = run(["docker", "exec", "-i", mysql, "sh", "-ec", MYSQL_CLI, "mysql", database],
+                   "预演账号与部门映射", stdin=ACCOUNT_SQL)
+        build_account_plan([json.loads(line) for line in text.splitlines()], overrides,
+                           auto_suffix=auto_suffix and not overrides)
+        preview = f"临时验收地址：http://{self.preview_host}:{self.port}。"
+        if not IPv4Address(self.preview_host).is_loopback:
+            preview += "请确认仅可信的运维局域网可访问。"
+        initial_password = read_initial_password()
+        confirm("停机", f"将暂停已激活的新版和旧版服务，创建旧版冷备并构建隔离候选。"
+                f"有效用户 {report['ruoyi_counts']['active_users']}，"
+                f"部门 {report['ruoyi_counts']['active_departments']}，"
+                f"冷备源目录约 {bytes_to_copy / (1024 ** 3):.2f} GiB。{preview}",
+                default_continue=False)
+        self.state = {
+            "legacy": str(self.legacy), "target": str(self.target), "phase": "stopping",
+            "units": units, "source": old, "source_mounts": report["source_bind_mounts"],
+            "restart_policies": restart_policies(old),
+            "manual_ruoyi": manual_ruoyi, "preview_port": self.port,
+            "preview_host": self.preview_host, "target_project": report["target_project"],
+            "target_seed": target_seed,
+            "account_overrides": overrides, "account_auto_suffix": auto_suffix and not overrides,
+            "source_files": capture_files(source_files(self.legacy)),
+            "target_files": capture_files(target_files(self.target)),
+            "image_ids": report["image_ids"], "attempt": None,
+            "source_bytes": bytes_to_copy,
+            "snapshot_ready": False, "cutover_started": False,
+        }
+        save_json(self.ledger, self.state)
+        return initial_password
+
+    def target_containers(self):
+        return deployment_state(docker_rows(), self.legacy, self.target,
+                                self.state["target_project"])[1]
+
+    def stop_initialized_target(self):
+        if directory_identity(self.target / "data") != self.state["target_seed"]:
+            fail("新版初始数据目录已变化，请核实后再迁移。")
+        containers = self.target_containers()
+        if containers:
+            running = {row["service"] for row in containers if row["state"] == "running"}
+            if {"glowlink-gateway", "glowlink-mongo", "glowlink-aiproxy-pg"} <= running:
+                authorization, _ = read_initialized_target(self.target, self.target_compose(), containers)
+                save_json(self.target_activation, authorization)
+            if not self.target_activation.is_file():
+                fail("尚未取得新版激活记录，请启动新版后重试。")
+            self.stop_target()
+        if not self.target_activation.is_file():
+            fail("尚未取得新版激活记录，请启动新版后重试。")
+        if self.target_containers():
+            fail("新版初始服务仍存在，无法继续迁移。")
+
+    def stop_target(self):
+        compose = self.target / "docker-compose.yml"
+        project = self.state.get("target_project") or self.target_compose()["name"]
+        args = source_compose_args(compose, project) + ["--env-file", str(self.target / ".env")]
+        _, containers = deployment_state(docker_rows(), self.legacy, self.target, project)
+        if any(row["project"] != project or row["config"] != str(compose) for row in containers):
+            fail("新版 Compose 项目与记录不一致，拒绝停止其他部署。")
+        if any(row["state"] not in ("running", "created", "exited", "dead") for row in containers):
+            fail("新版有暂停或重启中的容器，请先处理其状态。")
+        running = {row["service"]: row["container"] for row in containers if row["state"] == "running"}
+        mongo = running.pop("glowlink-mongo", None)
+        storage = {"glowlink-vector", "glowlink-aiproxy-pg", "glowlink-redis", "glowlink-minio"}
+        apps = [name for service, name in running.items() if service not in storage]
+        if apps:
+            # Stop by the verified container IDs/names to avoid Compose waiting on
+            # the dependency graph while MongoDB is intentionally still running.
+            container_stop(apps, storage=False)
+        if mongo:
+            run(["docker", "update", "--restart=no", mongo], "暂时关闭新版 MongoDB 自启")
+            stop_mongo(mongo)
+        container_stop([name for service, name in running.items() if service in storage])
+        run(args + ["down", "--timeout", "120"],
+            "停止新版 Glowlink", cwd=self.target, timeout=900)
+
+    def quiesce(self):
+        units = self.state["units"]
+        for unit, details in units.items():
+            enabled = details["UnitFileState"]
+            if enabled in ("enabled", "enabled-runtime"):
+                flags = ["--runtime"] if enabled == "enabled-runtime" else []
+                run(["systemctl", *flags, "disable", unit], f"暂时关闭 {unit} 自启动")
+        if units["jianmen-admin.service"]["LoadState"] == "loaded":
+            run(["systemctl", "stop", "jianmen-admin.service"], "停止旧若依服务", timeout=180)
+        manual = self.state["manual_ruoyi"]
+        processes = source_processes(self.legacy)
+        if manual and processes == [manual["pid"]]:
+            os.kill(manual["pid"], signal.SIGTERM)
+            until = time.monotonic() + 90
+            while source_processes(self.legacy) and time.monotonic() < until:
+                time.sleep(1)
+        if source_processes(self.legacy):
+            fail("仍有旧若依进程在运行。")
+        groups = self.state["source"]
+        # Shut down frontends before stopping MongoDB, PG, object storage and Redis.
+        rows = docker_rows()
+        existing = {row[0] for row in rows} & self.state["restart_policies"].keys()
+        if existing:
+            run(["docker", "update", "--restart=no", *sorted(existing)], "暂时关闭旧容器自启")
+        running = {row[0] for row in rows if row[1] == "running"}
+        for storage in (False, True):
+            names = [row["container"] for service, row in groups["fastgpt"].items()
+                     if (service in self.state["source_mounts"]) == storage
+                     and row["container"] in running]
+            mongo_name = groups["fastgpt"].get("mongo", {}).get("container")
+            if storage and mongo_name in names:
+                stop_mongo(mongo_name)
+                names.remove(mongo_name)
+            container_stop(names, storage=storage)
+        mysql_name = groups["mysql"]["mysql"]["container"]
+        if mysql_name in running:
+            container_stop([mysql_name])
+        if units["ry-mysql.service"]["LoadState"] == "loaded":
+            run(["systemctl", "stop", "ry-mysql.service"], "停止旧 MySQL 服务", timeout=180)
+        self.assert_source_stopped()
+        self.update(phase="frozen")
+
+    def assert_source_stopped(self):
+        source_files_expected = {str(self.legacy / "docker-compose.yml"),
+                                 str(self.legacy / "ry/docker-compose-mysql.yml")}
+        names = {row["container"] for group in self.state["source"].values()
+                 for row in group.values()}
+        rows = docker_rows()
+        if any((row[0] in names or row[4] in source_files_expected)
+               and row[1] not in ("exited", "created", "dead") for row in rows):
+            fail("旧版容器仍可能写入源数据，当前操作已停止。")
+        active = [row[0] for row in rows if row[1] not in ("exited", "created", "dead")]
+        if active:
+            mounts = json.loads(run(["docker", "inspect", *active], "排查仍挂载旧数据的容器"))
+            roots = (self.legacy / "data", self.legacy / "ry/data")
+            for item in mounts:
+                for mount in item["Mounts"]:
+                    if mount["Type"] != "bind" or not mount["RW"]:
+                        continue
+                    source = Path(mount["Source"]).resolve()
+                    if any(root == source or root in source.parents or source in root.parents
+                           for root in roots):
+                        fail(f"仍有可写挂载覆盖旧版目录：{item['Name']}。")
+        if source_processes(self.legacy):
+            fail("旧若依仍可能写入源数据，当前操作已停止。")
+        for unit in SYSTEMD_UNITS:
+            if unit_state(unit).get("ActiveState") not in ("inactive", "failed"):
+                fail(f"{unit} 仍可能启动旧版，当前操作已停止。")
+
+    def ensure_backup(self):
+        self.assert_source_stopped()
+        if capture_files(source_files(self.legacy)) != self.state["source_files"]:
+            fail("旧版部署配置在迁移期间被修改。请核对后回滚并开启新的迁移。")
+        if self.backup.exists():
+            if not (self.backup / "complete.json").is_file():
+                fail("备份目录缺少完成标记，需要人工核实。")
+            print("正在核对已有冷备与冻结的源数据。", flush=True)
+            verify_copy(self.legacy / "data", self.backup / "fastgpt")
+            verify_copy(self.legacy / "ry/data", self.backup / "mysql")
+            if not self.state["snapshot_ready"]:
+                self.update(snapshot_ready=True)
+            print("已核对现有冷备和冻结的源数据完全一致，继续使用本次冷备。", flush=True)
+            return
+        partial = self.work / ("backup-partial-" + secrets.token_hex(4))
+        partial.mkdir()
+        snapshot_copy(self.legacy / "data", partial / "fastgpt")
+        snapshot_copy(self.legacy / "ry/data", partial / "mysql")
+        self.assert_source_stopped()
+        verify_copy(self.legacy / "data", partial / "fastgpt")
+        verify_copy(self.legacy / "ry/data", partial / "mysql")
+        configs = partial / "config"
+        configs.mkdir()
+        for file in source_files(self.legacy):
+            if file.is_file():
+                name = str(file.relative_to(self.legacy)).replace("/", "-")
+                (configs / name).write_bytes(file.read_bytes())
+        save_json(partial / "complete.json", {"source_files": self.state["source_files"]})
+        run(["sync", "-f", str(partial)], "持久化备份", timeout=3600)
+        partial.rename(self.backup)
+        sync_dir(self.work)
+        self.update(snapshot_ready=True)
+        print(f"冷备已完成并校验：{self.backup}", flush=True)
+
+    def validate_config(self):
+        if capture_files(target_files(self.target)) != self.state["target_files"]:
+            fail("目标部署配置在迁移期间被修改，请检查变更。")
+        current_project = self.target_compose()["name"]
+        if current_project != self.state.get("target_project", current_project):
+            fail("新版 Compose 项目名在迁移期间被修改，请检查部署环境。")
+        if image_inventory(self.state["image_ids"]) != self.state["image_ids"]:
+            fail("预检记录的镜像标签已变化，请核实镜像后重新开立迁移。")
+
+    def target_compose(self):
+        return compose_config(self.target / "docker-compose.yml", self.target / ".env")
+
+    def migrate(self):
+        initial_password = self.initialize() if self.state is None else None
+        if self.state["phase"] in ("accepted", "rolled_back", "rolling_back"):
+            fail("当前迁移已验收或进入回滚，请查询状态或使用新状态目录。")
+        if self.state["phase"] == "awaiting_acceptance":
+            self.accept()
+            return
+        if self.state["cutover_started"]:
+            fail("当前迁移已开始切换。请先执行回滚并重新开立迁移。")
+        if "target_seed" not in self.state:
+            fail("当前状态由旧版脚本创建。请回滚后启动并激活新版，再用新状态目录迁移。")
+        self.port = self.state["preview_port"]
+        self.preview_host = self.state.get("preview_host", LOCALHOST)
+        if ((self.requested_port is not None and self.requested_port != self.port)
+                or (self.requested_host is not None and self.requested_host != self.preview_host)):
+            fail(f"本次迁移的隔离验收地址固定为 http://{self.preview_host}:{self.port}。")
+        self.validate_config()
+        if self.state["phase"] == "candidate_ready":
+            self.assert_source_stopped()
+            stage = Stage(self.work / self.state["attempt"], self.port, host=self.preview_host)
+            print("继续验收已有候选数据和账号表。", flush=True)
+            stage.up("glowlink-gateway", "glowlink-aiproxy", dependencies=True)
+            wait_http(self.port, LICENSE_STATUS_ROUTE, 600, host=stage.host)
+            stage.check_activation("4.16.2")
+            self.cutover(stage)
+            return
+        if self.state["phase"] == "stopping":
+            self.stop_initialized_target()
+            self.quiesce()
+        self.ensure_backup()
+        if shutil.disk_usage(self.work).free < self.state["source_bytes"] * 3 + 1024 ** 3:
+            fail("可用空间不足以建立候选。请核对上次失败保留的候选目录及可用空间。")
+        previous = self.state["attempt"]
+        if previous:
+            previous_path = self.work / previous
+            confirm("重试", "上次候选数据将保留供检查。重试会从已验证的冷备创建独立候选。")
+            if (previous_path / "compose.json").is_file():
+                Stage(previous_path).quiet_shutdown()
+        print("从冷备建立隔离候选，导入账户，执行数据升级并核对结果。", flush=True)
+        if initial_password is None:
+            initial_password = read_initial_password()
+        attempt = "jm-" + secrets.token_hex(6)
+        self.update(attempt=attempt)
+        stage = create_stage(self, self.work / attempt)
+        stage.prepare(self, initial_password)
+        self.cutover(stage)
+
+    def cutover(self, stage):
+        print(f"隔离验收地址：http://{self.preview_host}:{self.port}", flush=True)
+        print(f"账号对照表：{stage.path / 'accounts.csv'}（权限 0600）。", flush=True)
+        confirm("切换", "请先检查隔离环境中的 root 和迁移用户登录、部门、原文件下载、"
+                "模型调用、知识库检索及代表性工作流。确认后将停止候选并启动正式 Glowlink。",
+                default_continue=False)
+        self.assert_source_stopped()
+        self.validate_config()
+        verify_copy(self.legacy / "data", self.backup / "fastgpt")
+        verify_copy(self.legacy / "ry/data", self.backup / "mysql")
+        self.assert_source_stopped()
+        stage.quiet_shutdown()
+        if self.target_containers():
+            fail("新版 Compose 项目已有容器，请先核实目标部署。")
+        candidate = stage.path / "data"
+        target_data = self.target / "data"
+        if directory_identity(target_data) != self.state["target_seed"]:
+            fail("新版初始数据目录已变化，拒绝切换。")
+        if self.target_seed_backup.exists() or self.target_seed_backup.is_symlink():
+            fail("新版初始数据备份路径已存在，拒绝覆盖。")
+        backup_env = self.work / "target.env.before"
+        with backup_env.open("wb") as out:
+            out.write((self.target / ".env").read_bytes())
+            out.flush()
+            os.fsync(out.fileno())
+        run(["sync", "-f", str(candidate)], "持久化候选数据", timeout=3600)
+        self.update(cutover_started=True, phase="cutting_over")
+        target_data.rename(self.target_seed_backup)
+        sync_dir(self.target)
+        sync_dir(self.work)
+        candidate.rename(target_data)
+        sync_dir(self.target)
+        sync_dir(stage.path)
+        discard_pending_input()
+        launch = subprocess.run(["bash", "run.sh", "up"], cwd=str(self.target), check=False)
+        if launch.returncode:
+            fail("正式 Glowlink 启动失败。请执行 rollback。")
+        self.update(phase="awaiting_acceptance")
+        self.accept()
+
+    def accept(self):
+        host, port = gateway_endpoint(self.target_compose())
+        route = LICENSE_STATUS_ROUTE
+        wait_http(port, route, 480, host=host)
+        response = json.loads(endpoint(port, route, host=host))
+        if response.get("code") != 200 or not response["data"]["status"]["isValid"]:
+            fail("正式 Glowlink 已启动，但授权尚未生效。请确认授权后重新运行 migrate 验收。")
+        confirm("验收", "请在正式地址复核运行和权限。验收后冷备继续保留，仍可执行回滚。",
+                default_continue=False)
+        self.update(phase="accepted")
+        print(f"迁移完成。状态目录：{self.work}", flush=True)
+
+    def rollback(self):
+        if self.state is None:
+            fail("该状态目录没有迁移记录。")
+        if self.state["phase"] == "rolled_back":
+            self.verify_legacy_dataset_files()
+            print("该迁移已回滚，旧版知识库文件引用已检查。", flush=True)
+            return
+        if self.state["phase"] != "rolling_back":
+            confirm("回滚", "将停止本次迁移的候选或新版，恢复旧服务的原运行状态及自启动设置。"
+                    "新版切换后产生的数据随新版副本保留。", default_continue=False)
+            self.update(phase="rolling_back")
+        else:
+            print("继续已确认的回滚。", flush=True)
+        attempt = self.state["attempt"]
+        if attempt:
+            stage = Stage(self.work / attempt)
+            if stage.file.is_file():
+                stage.quiet_shutdown()
+        if self.state["cutover_started"]:
+            self.stop_target()
+            self.restore_target_seed()
+            original_env = self.work / "target.env.before"
+            if original_env.is_file():
+                temporary_env = self.target / ".env.jianmen-rollback"
+                temporary_env.write_bytes(original_env.read_bytes())
+                os.chmod(temporary_env, 0o600)
+                temporary_env.replace(self.target / ".env")
+                sync_dir(self.target)
+        if capture_files(source_files(self.legacy)) != self.state["source_files"]:
+            fail("旧版部署配置有变动。请恢复配置后重试回滚。")
+        for group, relative in (("fastgpt", "docker-compose.yml"),
+                                ("mysql", "ry/docker-compose-mysql.yml")):
+            services = self.state["source"][group]
+            wanted = [service for service, row in services.items() if row["state"] == "running"]
+            managed = (group == "mysql" and
+                       self.state["units"]["ry-mysql.service"]["ActiveState"] == "active")
+            if wanted and not managed:
+                project = services[wanted[0]]["project"]
+                path = self.legacy / relative
+                run(source_compose_args(path, project) + ["up", "-d", "--no-deps", "--pull", "never",
+                                                          *wanted],
+                    f"恢复旧版 {group} 容器", cwd=path.parent, timeout=900)
+        for unit in SYSTEMD_UNITS:
+            details = self.state["units"][unit]
+            enabled = details["UnitFileState"]
+            if enabled in ("enabled", "enabled-runtime"):
+                flags = ["--runtime"] if enabled == "enabled-runtime" else []
+                run(["systemctl", *flags, "enable", unit], f"恢复 {unit} 自启动")
+            elif enabled == "disabled" and unit_state(unit)["UnitFileState"] in (
+                "enabled", "enabled-runtime"
+            ):
+                run(["systemctl", "disable", unit], f"恢复 {unit} 的禁用状态")
+            if details["ActiveState"] == "active":
+                run(["systemctl", "start", unit], f"启动旧服务 {unit}", timeout=240)
+        self.restore_manual_ruoyi()
+        rows = docker_rows()
+        existing = {row[0] for row in rows}
+        for name, policy in self.state["restart_policies"].items():
+            if name in existing:
+                spec = policy["Name"] or "no"
+                if spec == "on-failure" and policy["MaximumRetryCount"]:
+                    spec += ":" + str(policy["MaximumRetryCount"])
+                run(["docker", "update", "--restart=" + spec, name], f"恢复 {name} 自启策略")
+        running = {(row[2], row[3]) for row in rows if row[1] == "running"}
+        expected = {(row["project"], name) for group in self.state["source"].values()
+                    for name, row in group.items() if row["state"] == "running"}
+        if expected - running:
+            fail("部分旧版容器未恢复运行，请检查后重试 rollback。")
+        self.verify_legacy_dataset_files()
+        self.update(phase="rolled_back")
+        print("旧版已恢复。原冷备及候选数据已保留。", flush=True)
+
+    def verify_legacy_dataset_files(self):
+        services = self.state["source"]["fastgpt"]
+        mongo = services.get("mongo", {})
+        if mongo.get("state") != "running":
+            return
+        compose_file = self.legacy / "docker-compose.yml"
+        container = mongo["container"]
+        expected = [container, "running", mongo["project"], "mongo", str(compose_file)]
+        if expected not in docker_rows():
+            fail("无法确认正在运行的旧版 MongoDB，未检查知识库文件。")
+        app = compose_config(compose_file)["services"]["fastgpt"]
+        database = db_name(app["environment"]["MONGODB_URI"])
+
+        def query(**parameters):
+            output = run(["docker", "exec", "-i", container, "sh", "-ec",
+                          MONGO_SCRIPT_CLI, "mongo", database], "检查旧知识库文件引用",
+                         stdin=dataset_file_reference_js(**parameters), timeout=1800)
+            return json.loads(output.strip().splitlines()[-1])
+
+        plan = query(forward=False)
+        if not (plan["changes"] or plan["issues"]):
+            return
+        report = self.work / f"rollback-dataset-files-{secrets.token_hex(4)}.json"
+        save_json(report, plan)
+        if plan["issues"]:
+            fail(f"旧版有无法安全恢复的知识库文件引用，请检查报告 {report}。")
+        confirm("恢复引用", f"已核对 {len(plan['changes'])} 个旧知识库文件的历史映射与 GridFS 原文件。"
+                f"确认恢复旧版可读的文件引用。变更记录：{report}。", default_continue=False)
+        query(changes=plan["changes"])
+        verified = query(forward=False)
+        if verified["changes"] or verified["issues"]:
+            fail("旧版知识库文件引用未通过复核，请检查后重试 rollback。")
+        print(f"已恢复并复核 {len(plan['changes'])} 个旧知识库文件引用。", flush=True)
+
+    def restore_target_seed(self):
+        live_data = self.target / "data"
+        seed = self.state.get("target_seed")
+        if live_data.is_symlink():
+            fail("发现新版 data 为符号链接，请人工检查。")
+        if seed and live_data.is_dir() and directory_identity(live_data) == seed:
+            return  # Cutover stopped before moving the seed, or a retry already restored it.
+        if seed and directory_identity(self.target_seed_backup) != seed:
+            fail("无法确认新版初始数据备份，拒绝移动当前数据。")
+        if live_data.exists():
+            archived = self.work / ("rolled-back-data-" + secrets.token_hex(4))
+            live_data.rename(archived)
+            sync_dir(self.target)
+            sync_dir(self.work)
+        if seed:
+            self.target_seed_backup.rename(live_data)
+            sync_dir(self.target)
+            sync_dir(self.work)
+
+    def restore_manual_ruoyi(self):
+        manual = self.state["manual_ruoyi"]
+        if not manual or source_processes(self.legacy):
+            return
+        mysql = self.state["source"]["mysql"]["mysql"]["container"]
+        database = compose_config(self.legacy / "ry/docker-compose-mysql.yml")["services"]["mysql"]
+        database = database.get("environment", {}).get("MYSQL_DATABASE") or "ry"
+        until = time.monotonic() + 120
+        while True:
+            try:
+                run(["docker", "exec", "-i", mysql, "sh", "-ec", MYSQL_CLI, "mysql", database],
+                    "等待旧版 MySQL", stdin="SELECT 1;", timeout=10)
+                break
+            except PreflightError:
+                if time.monotonic() >= until:
+                    fail("旧版 MySQL 未就绪，暂无法恢复手工启动的若依。")
+                time.sleep(2)
+
+        def restore_identity():
+            os.setgroups(manual["groups"])
+            os.setgid(manual["gid"])
+            os.setuid(manual["uid"])
+
+        with (self.work / "ruoyi-rollback.log").open("ab") as log:
+            process = subprocess.Popen(
+                manual["argv"], executable=manual["exe"], cwd=manual["cwd"], env=manual["env"],
+                stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True,
+                preexec_fn=restore_identity,
+            )
+        time.sleep(5)
+        if process.poll() is not None or process.pid not in source_processes(self.legacy):
+            fail("手工启动的若依未恢复，请查看 ruoyi-rollback.log。")
+
+
+def check_preview_ports(port, host):
+    for address in dict.fromkeys((LOCALHOST, host)):
+        try:
+            with socket.socket() as sock:
+                sock.bind((address, port))
+        except OSError:
+            fail(f"无法监听 {address}:{port}。请确认地址属于本机且端口可用。")
+
+
+def wait_http(port, route, timeout, *, host=LOCALHOST):
+    until = time.monotonic() + timeout
+    while time.monotonic() < until:
+        try:
+            endpoint(port, route, timeout=5, host=host)
+            return
+        except (OSError, urllib.error.URLError):
+            time.sleep(3)
+    fail(f"等待 HTTP 服务 {route} 就绪超时。")
+
+
+def runtime_value(value):
+    return value.replace("$$", "$")
+
+
+def compose_value(value):
+    return value.replace("$", "$$")
+
+
+def minio_url(host, user, password):
+    return "http://{}:{}@{}:9000".format(
+        urllib.parse.quote(runtime_value(user), safe=""),
+        urllib.parse.quote(runtime_value(password), safe=""), host,
+    )
+
+
+def listen(port, container_port, *, host=LOCALHOST):
+    return [{"host_ip": host, "published": str(port), "target": container_port,
+             "protocol": "tcp", "mode": "ingress"}]
+
+
+def configure_preview_urls(env, host, port):
+    public = f"http://{host}:{port}"
+    for key in ("FE_DOMAIN", "FILE_DOMAIN", "STORAGE_EXTERNAL_ENDPOINT",
+                "AGENT_SANDBOX_PREVIEW_PROXY_URL"):
+        if key in env:
+            env[key] = public
+    if "AGENT_SANDBOX_PROXY_URL" in env:
+        env["AGENT_SANDBOX_PROXY_URL"] = f"ws://{host}:{port}"
+    if "MINIO_BROWSER_REDIRECT_URL" in env:
+        env["MINIO_BROWSER_REDIRECT_URL"] = public + "/minio-console/"
+
+
+def create_stage(migration, path, *, from_backup=True):
+    """Build a standalone Compose with isolated networks and candidate-only write mounts."""
+    check_preview_ports(migration.port, migration.preview_host)
+    legacy, target = migration.legacy, migration.target
+    old = compose_config(legacy / "docker-compose.yml")
+    mysql = compose_config(legacy / "ry/docker-compose-mysql.yml")["services"]["mysql"]
+    new = compose_config(target / "docker-compose.yml", target / ".env")
+    validate_stage_template(new, target)
+    services = new["services"]
+    new["name"] = path.name
+    for net in new["networks"].values():
+        net["name"] = path.name + "_" + net["name"]
+    for config in new.get("configs", {}).values():
+        if "name" in config:
+            config["name"] = path.name + "_" + config["name"]
+    for service in services.values():
+        service.pop("container_name", None)
+        service.pop("ports", None)
+        service["restart"] = "no"
+        for mount in service.get("volumes", []):
+            source = Path(mount["source"]).resolve()
+            if source == target / "data" or target / "data" in source.parents:
+                mount["source"] = str(path / source.relative_to(target))
+    app = services["glowlink-app"]
+    prod_env = app["environment"].copy()
+    gateway = services["glowlink-gateway"]
+    gateway["ports"] = listen(migration.port, 80, host=migration.preview_host)
+    gateway["environment"]["GLOWLINK_PORT"] = str(migration.port)
+    for service in services.values():
+        configure_preview_urls(service.get("environment", {}), migration.preview_host, migration.port)
+    app["environment"]["AUTH_COOKIE_SECURE"] = "false"
+    # Isolate sandbox volumes created through the shared Docker socket.
+    prefix = path.name + "-session"
+    app["environment"]["AGENT_SANDBOX_OPENSANDBOX_VOLUME_NAME_PREFIX"] = prefix
+    services["glowlink-volume-manager"]["environment"]["VM_VOLUME_NAME_PREFIX"] = prefix
+
+    path.mkdir(mode=0o700)
+    if from_backup:
+        for name in ("fastgpt", "mysql"):
+            snapshot_copy(migration.backup / name, path / "source" / name)
+    for service in services.values():
+        for mount in service.get("volumes", []):
+            source = Path(mount["source"])
+            if source == path / "data" or path / "data" in source.parents:
+                source.mkdir(mode=0o755, parents=True, exist_ok=True)
+                if source.name == "agent-dependencies":
+                    source.chmod(0o755)
+                if source.name == "glowlink-code-repos":
+                    os.chown(str(source), 1001, 1001)
+    roots = {"mysql": legacy / "ry/data"}
+    roots.update({name: legacy / "data" for name in ("mongo", "pg", "aiproxy_pg", "fastgpt-minio")})
+    originals = dict(old["services"], mysql=mysql)
+    new["networks"]["source"] = {"name": path.name + "_source", "internal": True}
+    for name, root in roots.items():
+        original = originals[name]
+        data_dir = Path(migration.state["source_mounts"][name])
+        mount = next((m for m in original["volumes"]
+                      if m["type"] == "bind" and Path(m["source"]).resolve() == data_dir), None)
+        if not mount:
+            fail(f"旧版 {name} 挂载在预检后已发生变化。")
+        relative = data_dir.relative_to(root)
+        source_group = "mysql" if name == "mysql" else "fastgpt"
+        clone = path / "source" / source_group / relative
+        clone.mkdir(parents=True, exist_ok=True)
+        service = {k: original[k] for k in ("image", "environment", "command", "entrypoint")
+                   if original.get(k) is not None}
+        service.update({
+            "volumes": [{"type": "bind", "source": str(clone), "target": mount["target"]}],
+            "networks": {"source": {"aliases": sorted({name, original.get("container_name", name)})}},
+            "restart": "no",
+        })
+        if name == "fastgpt-minio":
+            service["networks"]["data"] = {}
+        services["source-" + name.replace("_", "-")] = service
+
+    legacy_app = old["services"]["fastgpt"]["environment"]
+    bridge_env = app["environment"].copy()
+    configure_preview_urls(bridge_env, LOCALHOST, migration.port)
+    bridge_env["ROOT_KEY"] = legacy_app["ROOT_KEY"]
+    bridge_env["AES256_SECRET_KEY"] = legacy_app["AES256_SECRET_KEY"]
+    bridge_env["SYNC_INDEX"] = "false"
+    bridge_env["LOG_ENABLE_CONSOLE"] = "true"
+    bridge_env["LOG_CONSOLE_LEVEL"] = "info"
+    bridge_env["CHAT_FILE_EXPIRE_TIME"] = legacy_app.get("CHAT_FILE_EXPIRE_TIME", "7")
+    bridge_env["SANDBOX_URL"] = "http://bridge-sandbox:3000"
+    bridge_env["PLUGIN_BASE_URL"] = "http://bridge-plugin:3000"
+    bridge_env["AIPROXY_API_ENDPOINT"] = "http://bridge-aiproxy:3000"
+    config_path = path / "legacy-config.json"
+    config_path.write_bytes((legacy / "config.json").read_bytes())
+    config_path.chmod(0o444)
+    services["bridge-414"] = {
+        "image": BRIDGE_IMAGES[0], "restart": "no",
+        "networks": {key: {} for key in app["networks"]},
+        "environment": bridge_env,
+        "volumes": [{"type": "bind", "source": str(config_path),
+                     "target": "/app/data/config.json", "read_only": True}],
+        "ports": listen(migration.port, 3000),
+    }
+    services["bridge-sandbox"] = {
+        "image": "jianmen-sandbox:v4.14.8", "restart": "no",
+        "networks": {"codesandbox": {}},
+    }
+    plugin_env = services["glowlink-plugin"]["environment"].copy()
+    plugin_env["FASTGPT_BASE_URL"] = "http://bridge-414:3000"
+    plugin_env["PORT"] = "3000"
+    services["bridge-plugin"] = {
+        "image": "jianmen-plugin:v0.5.4", "restart": "no",
+        "networks": {key: {} for key in services["glowlink-plugin"]["networks"]},
+        "environment": plugin_env,
+    }
+    services["bridge-aiproxy"] = dict(services["glowlink-aiproxy"], image="aiproxy:v0.3.5")
+    services["bridge-415"] = dict(app, image=BRIDGE_IMAGES[1],
+                                 ports=listen(migration.port, 3000))
+    services["bridge-415"]["environment"] = dict(
+        app["environment"], ROOT_KEY=legacy_app["ROOT_KEY"],
+        AES256_SECRET_KEY=legacy_app["AES256_SECRET_KEY"], SYNC_INDEX="false",
+    )
+    configure_preview_urls(services["bridge-415"]["environment"], LOCALHOST, migration.port)
+    services["bridge-415"].pop("depends_on", None)
+    services["bridge-415"]["networks"] = {
+        key: {"aliases": ["glowlink-app"]} for key in app["networks"]
+    }
+    source_minio = services["source-fastgpt-minio"]["environment"]
+    target_minio = services["glowlink-minio"]["environment"]
+    source_minio["MC_HOST_origin"] = compose_value(minio_url(
+        "127.0.0.1", source_minio["MINIO_ROOT_USER"], source_minio["MINIO_ROOT_PASSWORD"]))
+    source_minio["MC_HOST_candidate"] = compose_value(minio_url(
+        "glowlink-minio", target_minio["MINIO_ROOT_USER"], target_minio["MINIO_ROOT_PASSWORD"]))
+    save_json(path / "compose.json", new)
+    return Stage(path, migration.port, {
+        "old_mongo": db_name(legacy_app["MONGODB_URI"]),
+        "new_mongo": db_name(prod_env["MONGODB_URI"]),
+        "mysql": mysql.get("environment", {}).get("MYSQL_DATABASE", "ry") or "ry",
+        "old_root_key": runtime_value(legacy_app["ROOT_KEY"]),
+        "new_root_key": runtime_value(prod_env["ROOT_KEY"]),
+        "new_root_password": runtime_value(prod_env["DEFAULT_ROOT_PSW"]),
+        "old_aes": runtime_value(legacy_app["AES256_SECRET_KEY"]),
+        "new_aes": runtime_value(prod_env["AES256_SECRET_KEY"]),
+        "public_bucket": runtime_value(prod_env["STORAGE_PUBLIC_BUCKET"]),
+        "private_bucket": runtime_value(prod_env["STORAGE_PRIVATE_BUCKET"]),
+        "plugin_bucket": old["services"].get("fastgpt-plugin", {}).get("environment", {}).get(
+            "MINIO_BUCKET"),
+    })
+
+
+class Stage:
+    def __init__(self, path, port=None, config=None, *, host=LOCALHOST):
+        self.path = path
+        self.file = path / "compose.json"
+        self.port = port
+        self.host = host
+        self.config = config
+        self.prefix = ["docker", "compose", "--env-file", "/dev/null", "-f", str(self.file),
+                       "--project-directory", str(path), "-p", path.name]
+
+    def compose(self, *args, timeout=600):
+        return run(self.prefix + list(args), f"候选 Compose {args[0]}", cwd=self.path, timeout=timeout)
+
+    def up(self, *services, dependencies=False):
+        flags = [] if dependencies else ["--no-deps"]
+        self.compose("up", "-d", "--pull", "never", *flags, *services, timeout=900)
+
+    def stop(self, *services, grace=120):
+        self.compose("stop", "--timeout", str(grace), *services, timeout=900)
+
+    def quiet_shutdown(self):
+        mongo_services = {"glowlink-mongo", "source-mongo"}
+        storage = {"glowlink-vector", "glowlink-aiproxy-pg", "glowlink-minio", "glowlink-redis",
+                   "source-pg", "source-aiproxy-pg", "source-fastgpt-minio", "source-mysql"}
+        rows = [row for row in docker_rows() if row[2] == self.path.name]
+        if any(row[4] != str(self.file) for row in rows):
+            fail("候选项目与 Compose 记录不一致，拒绝停止其他部署。")
+        if any(row[1] not in ("running", "created", "exited", "dead") for row in rows):
+            fail("候选中有暂停或重启中的容器，请先处理其状态。")
+        running = {row[3]: row[0] for row in rows if row[1] == "running"}
+        container_stop([name for service, name in running.items()
+                        if service not in mongo_services | storage], storage=False)
+        for service in sorted(mongo_services & running.keys()):
+            stop_mongo(running[service])
+        container_stop([name for service, name in running.items() if service in storage])
+        self.compose("down", "--timeout", "120", timeout=900)
+
+    def cid(self, service):
+        container = self.compose("ps", "-q", service).strip()
+        if not re.fullmatch(r"[a-f0-9]{12,64}", container):
+            fail(f"候选容器 {service} 未运行。")
+        return container
+
+    def exec_args(self, service, *args):
+        return ["docker", "exec", "-i", self.cid(service), *args]
+
+    def exec(self, service, *args, stdin=None, timeout=90):
+        return run(self.exec_args(service, *args), f"候选 {service} 数据操作",
+                   stdin=stdin, timeout=timeout)
+
+    def mongo(self, service, name, javascript, *, timeout=240):
+        output = self.exec(service, "sh", "-ec", MONGO_CLI + ' --eval "$2"',
+                           "mongo", name, javascript, timeout=timeout)
+        return json.loads(output.strip().splitlines()[-1])
+
+    def dataset_file_refs(self, service, database, **parameters):
+        output = self.exec(service, "sh", "-ec", MONGO_SCRIPT_CLI, "mongo", database,
+                           stdin=dataset_file_reference_js(**parameters), timeout=1800)
+        return json.loads(output.strip().splitlines()[-1])
+
+    def wait(self, name, callback, timeout=300):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            try:
+                if callback():
+                    return
+            except (PreflightError, ValueError, IndexError):
+                pass
+            time.sleep(3)
+        fail(f"等待候选 {name} 就绪超时。可检查 {self.file} 所属容器日志。")
+
+    def wait_mongo(self, service, database):
+        self.wait(service, lambda: self.mongo(
+            service, database, "print(JSON.stringify(db.isMaster().ismaster===true))",
+        ))
+
+    def wait_pg(self, service):
+        self.wait(service, lambda: self.exec(
+            service, "sh", "-ec",
+            PG_CMD + 'exec psql -X -w -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT 1"',
+            timeout=15,
+        ).strip() == "1")
+
+    def copy_archive(self, source, dest, archive, dump, restore):
+        filename = self.path / archive
+        log_path = self.path / (archive + ".log")
+        with filename.open("wb") as out, log_path.open("wb") as log:
+            result = subprocess.run(self.exec_args(source, *dump), stdout=out, stderr=log,
+                                    timeout=14400, check=False)
+            if result.returncode or out.tell() == 0:
+                fail(f"{source} 逻辑导出失败。详见 {log_path}。")
+        with filename.open("rb") as inp, log_path.open("ab") as log:
+            result = subprocess.run(self.exec_args(dest, *restore), stdin=inp, stdout=log,
+                                    stderr=log, timeout=14400, check=False)
+            if result.returncode:
+                fail(f"{dest} 逻辑导入失败。详见 {log_path}。")
+
+    def restore_stores(self):
+        self.wait_mongo("source-mongo", self.config["old_mongo"])
+        self.wait_mongo("glowlink-mongo", self.config["new_mongo"])
+        mongo_auth = (' -u "$MONGO_INITDB_ROOT_USERNAME" -p "$MONGO_INITDB_ROOT_PASSWORD"'
+                      ' --authenticationDatabase admin')
+        self.copy_archive(
+            "source-mongo", "glowlink-mongo", "mongo.archive.gz",
+            ["sh", "-ec", "exec mongodump --archive --gzip" + mongo_auth + ' --db "$1"',
+             "mongodump", self.config["old_mongo"]],
+            ["sh", "-ec", "exec mongorestore --archive --gzip --stopOnError" + mongo_auth +
+             ' --nsInclude "$1.*" --nsFrom "$1.*" --nsTo "$2.*"',
+             "mongorestore", self.config["old_mongo"], self.config["new_mongo"]],
+        )
+        for source, dest in (("source-pg", "glowlink-vector"),
+                             ("source-aiproxy-pg", "glowlink-aiproxy-pg")):
+            self.wait_pg(source)
+            self.wait_pg(dest)
+            self.copy_archive(
+                source, dest, dest + ".dump",
+                ["sh", "-ec", PG_CMD + 'exec pg_dump -Fc --no-owner --no-privileges'
+                 ' -w -U "$POSTGRES_USER" -d "$POSTGRES_DB"'],
+                ["sh", "-ec", PG_CMD + 'exec pg_restore --exit-on-error --single-transaction'
+                 ' --no-owner --no-privileges -w -U "$POSTGRES_USER" -d "$POSTGRES_DB"'],
+            )
+        self.copy_objects()
+
+    def mc(self, *args, timeout=900):
+        return self.exec("source-fastgpt-minio", "mc", "--json", *args, timeout=timeout)
+
+    def object_manifest(self, alias, bucket):
+        output = self.mc("ls", "--recursive", f"{alias}/{bucket}")
+        objects = {}
+        for line in output.splitlines():
+            item = json.loads(line)
+            if item.get("status") != "success" or item.get("type") != "file":
+                fail(f"对象存储 {alias}/{bucket} 返回了不可验证的清单。")
+            objects[item["key"]] = item["size"]
+        return objects
+
+    def copy_objects(self):
+        self.wait("旧对象存储", lambda: self.mc("ready", "origin", timeout=20) != "", 240)
+        self.wait("新版对象存储", lambda: self.mc("ready", "candidate", timeout=20) != "", 240)
+        public, private = self.config["public_bucket"], self.config["private_bucket"]
+        if public == private:
+            fail("目标公有桶与私有桶相同。")
+        for bucket in (public, private):
+            self.mc("mb", "--ignore-existing", "candidate/" + bucket)
+        mapping = {"glowlink-private": private, "fastgpt-private": private,
+                   "glowlink-public": public, "fastgpt-public": public}
+        if self.config["plugin_bucket"]:
+            mapping[self.config["plugin_bucket"]] = public
+        mapped = {public: {}, private: {}}
+        for line in self.mc("ls", "origin").splitlines():
+            item = json.loads(line)
+            bucket = item["key"].rstrip("/")
+            if item.get("status") != "success" or bucket not in mapping:
+                fail("发现未确认映射的旧对象存储桶。请检查实际桶与预期公私属性。")
+            target = mapping[bucket]
+            source_items = self.object_manifest("origin", bucket)
+            if set(source_items) & set(mapped[target]):
+                fail("多个旧桶含同名对象，拒绝覆盖。")
+            if source_items:
+                self.mc("mirror", "origin/" + bucket, "candidate/" + target, timeout=14400)
+            mapped[target].update(source_items)
+        for bucket, expected in mapped.items():
+            if self.object_manifest("candidate", bucket) != expected:
+                fail(f"对象迁移前后键名或大小不一致：{bucket}。")
+        save_json(self.path / "object-counts.json", {bucket: len(items) for bucket, items in mapped.items()})
+
+    def api(self, route, data=None, *, key=None, timeout=120, label=None):
+        headers = {}
+        if key:
+            headers["rootkey"] = key
+        try:
+            output = endpoint(self.port, route, data, headers, timeout, host=self.host)
+            response = json.loads(output)
+        except urllib.error.HTTPError as exc:
+            if label:
+                (self.path / (label + ".http-error")).write_bytes(exc.read(1024 * 1024))
+            fail(f"候选接口 {route} 调用失败（HTTP {exc.code}）。可查看候选升级报告。")
+        except (OSError, ValueError, urllib.error.URLError):
+            fail(f"候选接口 {route} 调用失败或响应无效。")
+        if label:
+            save_json(self.path / (label + ".json"), response)
+        if not isinstance(response, dict) or response.get("code") != 200:
+            fail(f"候选接口 {route} 返回业务错误。可查看候选升级报告。")
+        return response.get("data")
+
+    def upgrade(self, route, data, label, *, old_key=False):
+        key = self.config["old_root_key" if old_key else "new_root_key"]
+        print(f"执行候选升级接口 {route}（{label}）", flush=True)
+        return self.api("/api/admin/" + route, data, key=key, timeout=7200, label=label)
+
+    def dry_and_apply(self, route, *, old_key=False, body=None, needed=None):
+        stem = route.replace("/", "-")
+        args = dict(body or {})
+        preview = self.upgrade(route, dict(args, dryRun=True), stem + "-preview", old_key=old_key)
+        assert_upgrade_result(preview, route)
+        if needed is not None and not needed(preview):
+            return preview
+        print(f"{stem} 预检通过，继续更新候选。报告：{self.path / (stem + '-preview.json')}。",
+              flush=True)
+        result = self.upgrade(route, dict(args, dryRun=False), stem + "-apply", old_key=old_key)
+        assert_upgrade_result(result, route)
+        return result
+
+    def resource_state(self, service, database):
+        return self.mongo(service, database, """
+const root=db.users.findOne({username:'root'}, {_id:1});
+const member=root && db.team_members.findOne({userId:root._id, role:'owner'});
+if (!root || !member || db.users.countDocuments({}) !== 1 || db.teams.countDocuments({}) !== 1) {
+    throw Error('Expected one root and one owned team');
+}
+const totals = {};
+for (const n of ['datasets', 'dataset_collections', 'dataset_datas', 'dataset_data_texts',
+                 'apps','app_versions','team_members','team_group_members']) {
+    totals[n] = db.getCollection(n).countDocuments({});
+}
+totals.rootId = root._id.valueOf();
+totals.memberId = member._id.valueOf();
+totals.teamId = member.teamId.valueOf();
+totals.appIds = db.apps.find({type:{$nin:['folder','toolFolder']}}, {_id:1})
+    .sort({_id:1}).map(x=>x._id.valueOf());
+totals.datasetIds = db.datasets.find({}, {_id:1}).sort({_id:1}).map(x=>x._id.valueOf());
+totals.vectorModels = db.datasets.find({type:{$ne:'folder'},vectorModel:{$type:'string'}},
+    {vectorModel:1}).sort({_id:1}).map(x=>({id:x._id.valueOf(), model:x.vectorModel}));
+totals.legacyModels = db.system_models.countDocuments({});
+totals.v1 = db.apps.countDocuments({type:{$in:['simple','advanced']},version:{$ne:'v2'}});
+totals.customSystemTools = db.app_system_plugins.countDocuments({});
+totals.gridfsRefs = db.dataset_collections.countDocuments({
+    type:'file', fileId:{$regex:/^[0-9a-f]{24}$/i}
+})+db.dataset_collections.countDocuments({type:'file',fileId:{$type:'objectId'}});
+totals.completedFileMigrations = db.dataset_migration_logs.countDocuments({status:'completed'});
+print(JSON.stringify(totals));
+""")
+
+    def prepare(self, migration, initial_password):
+        self.up("source-mongo", "source-pg", "source-aiproxy-pg", "source-fastgpt-minio",
+                "source-mysql", "glowlink-mongo", "glowlink-vector", "glowlink-aiproxy-pg",
+                "glowlink-minio", "glowlink-redis")
+        self.restore_stores()
+        self.wait("源 MySQL 副本", lambda: self.exec(
+            "source-mysql", "sh", "-ec", MYSQL_CLI, "mysql", self.config["mysql"],
+            stdin="SELECT 1;").strip() == "1")
+        baseline = self.resource_state("source-mongo", self.config["old_mongo"])
+        if baseline["customSystemTools"]:
+            fail("旧版含自定义系统工具，需要先制定独立的工具迁移方案。")
+        rollback_plan = self.dataset_file_refs("source-mongo", self.config["old_mongo"], forward=False)
+        if rollback_plan["changes"] or rollback_plan["issues"]:
+            report = self.path / "rollback-dataset-files-preview.json"
+            save_json(report, rollback_plan)
+            if rollback_plan["issues"]:
+                fail(f"旧版存在无法安全回滚的知识库文件引用，请检查报告 {report}。")
+            confirm("继续", f"冷备中有 {len(rollback_plan['changes'])} 个知识库文件已指向 MinIO。"
+                    f"回滚时须确认恢复旧版可读的 GridFS 引用。预检报告：{report}。")
+        accounts, orgs = self.plan_accounts(migration.state["account_overrides"],
+                                             migration.state["account_auto_suffix"])
+        save_json(self.path / "source-resources.json", baseline)
+        print(f"候选已导入数据库和对象。计划迁移 {len(accounts)} 个用户、{len(orgs)} 个部门。", flush=True)
+        self.restore_completed_dataset_migrations()
+        self.upgrade_414()
+        self.copy_activation(load_json(migration.target_activation))
+        self.upgrade_415(baseline)
+        self.rekey_secrets()
+        self.up("glowlink-gateway", "glowlink-aiproxy", dependencies=True)
+        self.host = migration.preview_host
+        wait_http(self.port, LICENSE_STATUS_ROUTE, 600, host=self.host)
+        self.check_activation("4.16.2")
+        self.ensure_root_ownership(baseline)
+        self.upgrade_416(baseline)
+        self.validate_resources(baseline)
+        self.install_accounts(accounts, orgs, baseline, initial_password)
+        migration.update(phase="candidate_ready")
+
+    def ensure_root_ownership(self, baseline):
+        config = json.dumps({"team": baseline["teamId"], "owner": baseline["memberId"]})
+        code = "const root=" + config + r""";
+const team=ObjectId(root.team);
+const owner=ObjectId(root.owner);
+const collections=['apps','datasets','agent_skills'];
+const totals={otherTeam:0, otherOwner:0, shared:0};
+for(const name of collections) {
+    const c=db.getCollection(name);
+    totals.otherTeam+=c.countDocuments({teamId:{$ne:team}});
+    totals.otherOwner+=c.countDocuments({teamId:team,tmbId:{$ne:owner}});
+}
+const sharedFilter={teamId:team, resourceType:{$in:['app','dataset','agentSkill']},
+    $or:[{tmbId:{$ne:owner}},{groupId:{$exists:true}},{orgId:{$exists:true}}]};
+totals.shared=db.resource_permissions.countDocuments(sharedFilter);
+"""
+        database = self.config["new_mongo"]
+        result = self.mongo("glowlink-mongo", database, code + "print(JSON.stringify(totals));")
+        if result["otherTeam"]:
+            fail("旧资源中发现无法归属到 root 团队的记录，请核实后重试。")
+        if not (result["otherOwner"] or result["shared"]):
+            return
+        confirm("归属root", f"候选有 {result['otherOwner']} 条资源需要修复所有者，"
+                f"以及 {result['shared']} 条非 root 资源授权。确认归属 root 并清除这些候选授权。",
+                default_continue=False)
+        self.mongo("glowlink-mongo", database, code + r"""
+for(const name of collections) {
+    db.getCollection(name).updateMany({teamId:team,tmbId:{$ne:owner}},{$set:{tmbId:owner}});
+}
+db.resource_permissions.deleteMany(sharedFilter);
+print(JSON.stringify(db.resource_permissions.countDocuments(sharedFilter)));
+""")
+
+    def restore_completed_dataset_migrations(self):
+        def query(**parameters):
+            return self.dataset_file_refs("glowlink-mongo", self.config["new_mongo"], **parameters)
+
+        plan = query(forward=True)
+        if not (plan["changes"] or plan["issues"]):
+            return
+        report = self.path / "completed-dataset-migrations.json"
+        save_json(report, plan)
+        if plan["issues"]:
+            fail(f"候选存在不明确的历史文件迁移记录，请检查报告 {report}。")
+        objects = self.object_manifest("candidate", self.config["private_bucket"])
+        if any(objects.get(change["to"]) != change["size"] for change in plan["changes"]):
+            fail(f"候选私有桶内的历史迁移对象缺失或大小不符，请检查报告 {report}。")
+        print(f"候选的 {len(plan['changes'])} 个知识库原文件已有迁移记录，"
+              "将恢复对已核对对象的引用。", flush=True)
+        query(changes=plan["changes"])
+        if query(forward=True) != {"changes": [], "issues": []}:
+            fail("候选的历史文件迁移引用未通过复核。")
+
+    def upgrade_414(self):
+        print("使用隔离的 4.14.8.2 处理工具目录、S3 与旧分享记录。", flush=True)
+        self.up("bridge-sandbox", "bridge-plugin", "bridge-aiproxy")
+        self.up("bridge-414")
+        wait_http(self.port, "/api/common/system/getInitData", 600)
+        for route in EARLY_COMMUNITY:
+            result = self.upgrade(route, {}, route, old_key=True)
+            assert_upgrade_result(result, route)
+            if route == "initv4144":
+                self.wait("历史聊天反馈迁移", self.feedback_migrated, 7200)
+        self.stop("bridge-414", "bridge-aiproxy", "bridge-plugin")
+        self.stop("bridge-sandbox", grace=5)
+
+    def feedback_migrated(self):
+        logs = self.compose("logs", "--no-color", "bridge-414")
+        return any(marker in logs for marker in ("No chats with feedback found",
+                                                   "Migration feedback completed!"))
+
+    def upgrade_415(self, baseline):
+        print("使用隔离的 4.15.4 预检会话索引并清理历史工作流结构。", flush=True)
+        self.up("glowlink-aiproxy", "glowlink-code-sandbox", "opensandbox-server",
+                "glowlink-agent-sandbox-proxy", "glowlink-volume-manager", dependencies=True)
+        self.up("bridge-415")
+        self.up("glowlink-plugin")
+        wait_http(self.port, "/api/common/system/getInitData", 600)
+        self.check_activation("4.15.4")
+        self.dry_and_apply("dataClean/cleanupDuplicateChats", old_key=True,
+                           body={"sampleLimit": 20},
+                           needed=lambda x: x.get("duplicateDocumentCount", 0) > 0)
+        if baseline["v1"]:
+            self.dry_and_apply("dataClean/v1WorkflowToV2", old_key=True)
+        self.dry_and_apply("dataClean/initWorkflowData", old_key=True,
+                           body={"batchSize": 1000, "writeBatchSize": 10},
+                           needed=lambda x: (x["total"]["fixableDocumentCount"] > 0
+                                             or x["total"]["formatChangedDocumentCount"] > 0))
+        # The 4.11.1 source predates Skill Debug and Agent Sandbox. The 4.16
+        # sandbox dry-run below is authoritative for later-shaped records.
+        result = self.upgrade("initv4151", {}, "initv4151", old_key=True)
+        assert_upgrade_result(result, "initv4151")
+        self.stop("bridge-415", "glowlink-plugin")
+
+    def upgrade_416(self, baseline):
+        print("执行 HTTP 工具、沙盒、工具 Schema 和模型引用迁移。", flush=True)
+        for route in ("4160/initHttpToolSchema", "4160/initUserSandbox",
+                      "4161/initToolJsonSchemaStorage"):
+            self.dry_and_apply(route)
+        self.normalize_legacy_workflow_config()
+        database = self.config["new_mongo"]
+        model_count = lambda: self.mongo(
+            "glowlink-mongo", database, "print(db.ai_models.countDocuments({scope:'system'}));")
+        if baseline["legacyModels"] or baseline["apps"] or baseline["datasets"]:
+            self.wait("新版系统模型初始化", model_count, 180)
+            self.dry_and_apply("4163/backfillModelReferences")
+        elif model_count():
+            self.dry_and_apply("4163/backfillModelReferences")
+        if baseline["team_group_members"]:
+            self.dry_and_apply("4164/backfillGroupMemberTeamId")
+
+    def normalize_legacy_workflow_config(self):
+        # Mirrors the supported Glowlink migration in
+        # packages/global/core/workflow/migration/legacy/systemConfig.ts.
+        def check(apply, mode):
+            result = self.mongo("glowlink-mongo", self.config["new_mongo"],
+                                "const apply=" + json.dumps(apply) + ";\n" +
+                                LEGACY_WORKFLOW_CONFIG_JS, timeout=1800)
+            save_json(self.path / f"workflow-config-{mode}.json", result)
+            if result["issues"]:
+                fail("存在无法安全迁入 chatConfig 的旧工作流设置，请查看候选报告。")
+            return result
+
+        preview = check(False, "preview")
+        if preview["documents"]:
+            print(f"将把 {preview['documents']} 条工作流记录的旧配置迁入 chatConfig。", flush=True)
+            applied = check(True, "apply")
+            if applied["written"] != preview["documents"] or check(False, "verify")["documents"]:
+                fail("工作流设置迁移未全部完成。")
+
+    def validate_resources(self, before):
+        after = self.resource_state("glowlink-mongo", self.config["new_mongo"])
+        for key in ("rootId", "memberId", "teamId", "appIds", "datasetIds",
+                    "dataset_collections", "dataset_datas", "dataset_data_texts", "app_versions"):
+            if after[key] != before[key]:
+                fail(f"资源验收不一致：{key}。请核对候选报告。")
+        if after["gridfsRefs"]:
+            fail("升级后仍有知识库记录引用 GridFS，拒绝切换。")
+        if before["vectorModels"]:
+            query = "const expected=" + json.dumps(before["vectorModels"]) + r""";
+let mismatches=0;
+for(const row of expected) {
+    const dataset=db.datasets.findOne({_id:ObjectId(row.id)});
+    const model=dataset && dataset.vectorModelId
+        ? db.ai_models.findOne({_id:ObjectId(String(dataset.vectorModelId))})
+        : null;
+    if(!model || model.model!==row.model) mismatches++;
+}
+print(JSON.stringify(mismatches));
+"""
+            if self.mongo("glowlink-mongo", self.config["new_mongo"], query):
+                fail("新版引用的嵌入模型与旧知识库不一致，需核对旧模型渠道后再切换。")
+        # A file row keeps its key and the MinIO private bucket changes independently.
+        keys = self.mongo("glowlink-mongo", self.config["new_mongo"], """
+const fileRows = db.dataset_collections.find({type:'file'}, {fileId:1,_id:0}).toArray();
+print(JSON.stringify(fileRows.map(row=>String(row.fileId || ''))));
+""")
+        objects = self.object_manifest("candidate", self.config["private_bucket"])
+        missing = sum(key not in objects for key in keys)
+        if missing:
+            fail(f"候选私有桶缺少 {missing} 个知识库原文件对象引用。")
+        legacy_images = self.validate_legacy_dataset_images()
+        def pg_rows(service, query):
+            return self.exec(service, "sh", "-ec", PG_CMD +
+                             'exec psql -X -w -U "$POSTGRES_USER" -d "$POSTGRES_DB" '
+                             '-Atc "$1"', "psql", query, timeout=1800).splitlines()
+
+        vector_source = pg_rows("source-pg", VECTOR_CHECK_SQL)
+        if vector_source != pg_rows("glowlink-vector", VECTOR_CHECK_SQL):
+            fail("知识库向量的标识、归属或向量值在迁移前后不一致。")
+        channels = "SELECT COUNT(*) FROM public.channels"
+        channel_source = pg_rows("source-aiproxy-pg", channels)
+        if channel_source != pg_rows("glowlink-aiproxy-pg", channels):
+            fail("模型渠道数量在迁移前后不一致。")
+        counts = {"modeldata": sum(int(line.split("|", 1)[0]) for line in vector_source),
+                  "channels": int(channel_source[0])}
+        save_json(self.path / "validated-resources.json",
+                  {**after, **counts, **legacy_images, "verifiedDatasetObjects": len(keys)})
+
+    def validate_legacy_dataset_images(self):
+        # ObjectId URLs are still served from MongoDB's images collection.
+        # They are separate from MinIO objects and the dataset_image GridFS bucket.
+        query = r"""
+const pattern = /\/api\/system\/img\/([0-9a-f]{24})(?:\.[a-z0-9]+)?(?=$|[\s)"'#?<>])/ig;
+const ids = new Set();
+db.dataset_datas.find({$or:[{q:/\/api\/system\/img\//},{a:/\/api\/system\/img\//}]},
+                     {q:1,a:1}).forEach(row => {
+    for (const text of [row.q,row.a]) {
+        if (typeof text !== 'string') continue;
+        pattern.lastIndex = 0;
+        let match;
+        while ((match = pattern.exec(text)) !== null) ids.add(match[1].toLowerCase());
+    }
+});
+const images = {};
+for (const id of ids) {
+    const row = db.images.findOne({_id:ObjectId(id)},{binary:1,metadata:1});
+    if (row && row.binary && typeof row.binary.base64 === 'function') {
+        images[id] = hex_md5(row.binary.base64());
+    }
+}
+print(JSON.stringify({references:ids.size,images:images}));
+"""
+        original = self.mongo("source-mongo", self.config["old_mongo"], query, timeout=1800)
+        candidate = self.mongo("glowlink-mongo", self.config["new_mongo"], query, timeout=1800)
+        if any(candidate["images"].get(key) != digest for key, digest in original["images"].items()):
+            fail("候选缺少旧版知识库 MongoDB 图片引用或图片内容已变化。")
+        return {
+            "verifiedLegacyDatasetImages": len(original["images"]),
+            "missingLegacyDatasetImagesAtSource": original["references"] - len(original["images"]),
+        }
+
+    def plan_accounts(self, overrides, auto_suffix):
+        rows = self.exec("source-mysql", "sh", "-ec", MYSQL_CLI, "mysql", self.config["mysql"],
+                         stdin=ACCOUNT_SQL)
+        items = [json.loads(line) for line in rows.splitlines()]
+        users, departments = build_account_plan(items, overrides, auto_suffix=auto_suffix)
+        with (self.path / "accounts.csv").open("w", encoding="utf-8-sig", newline="") as out:
+            writer = csv.writer(out)
+            writer.writerow(["旧用户ID", "旧账号", "新账号", "旧部门ID",
+                             "目标部门ID", "账号状态"])
+            for account in users:
+                writer.writerow([csv_cell(account[key]) for key in ("id", "oldLogin", "username",
+                                 "oldDept", "org", "status")])
+            out.flush()
+            os.fsync(out.fileno())
+        return users, departments
+
+    def login(self, username, password):
+        query = urllib.parse.urlencode({"username": username})
+        challenge = self.api("/api/support/user/account/preLogin?" + query)
+        result = self.api("/api/support/user/account/loginByPassword", {
+            "username": username, "password": sha(password),
+            "code": challenge["code"], "language": "zh-CN",
+        })
+        if not result.get("token"):
+            fail("候选登录未返回有效会话。")
+        return result
+
+    def copy_activation(self, authorization):
+        if not isinstance(authorization, dict) or not authorization.get("licenseCode"):
+            fail("读取到的新版激活记录无效。")
+        program = (
+            "var activation=" + json.dumps(authorization, ensure_ascii=True) + ";\n"
+            "try {\n"
+            "  db.systemconfigs.deleteMany({type:'license'});\n"
+            "  var result=db.systemconfigs.insertOne({type:'license',value:activation,createTime:new Date()});\n"
+            "  if (!result.acknowledged) quit(1);\n"
+            "  print('MIGRATION_ACTIVATION_OK');\n"
+            "} catch (error) { quit(1); }\n"
+        )
+        output = self.exec("glowlink-mongo", "sh", "-ec", MONGO_CLI, "mongo",
+                           self.config["new_mongo"], stdin=program)
+        if "MIGRATION_ACTIVATION_OK" not in output.splitlines():
+            fail("未能将已激活的新版授权复制到候选数据库。")
+
+    def check_activation(self, version):
+        current = self.api(LICENSE_STATUS_ROUTE)
+        if not current["status"]["isValid"]:
+            fail(f"候选 {version} 无法读取或验证已激活的新版授权，迁移已暂停。")
+
+    def install_accounts(self, users, orgs, baseline, initial_password):
+        if not users and not orgs:
+            return
+        license_info = self.api(LICENSE_STATUS_ROUTE)
+        if not license_info["status"]["isValid"]:
+            fail("候选 Glowlink 授权无效，拒绝导入账号。")
+        max_users = (license_info.get("license") or {}).get("maxUsers")
+        limit_error = user_limit_error(max_users, len(users) + license_info["usage"]["users"])
+        if limit_error:
+            fail(limit_error)
+        root_login = self.login("root", self.config["new_root_password"])
+        if str(root_login["user"]["team"]["teamId"]) != baseline["teamId"]:
+            fail("新版 root 登录后的团队与源资源归属不一致。")
+        print(f"将导入 {len(users)} 个账号和 {len(orgs)} 个部门。旧资源由 root 管理，"
+              "有异常部门引用的账号放入“待分配”。", flush=True)
+        digest = sha(sha(initial_password))
+        payload = {
+            "teamId": baseline["teamId"], "rootId": baseline["rootId"],
+            "users": [dict({k: u[k] for k in ("username", "name", "org", "status", "legacy")},
+                           digest=digest) for u in users],
+            "departments": orgs,
+        }
+        script = Path(__file__).with_name("migrate_members.js").read_text(encoding="utf-8")
+        output = self.exec(
+            "glowlink-mongo", "sh", "-ec", MONGO_SCRIPT_CLI,
+            "mongo", self.config["new_mongo"], stdin=(
+                "var plan=" + json.dumps(payload, ensure_ascii=True) + ";\n" + script),
+            timeout=1800,
+        )
+        if "MIGRATION_MEMBERS_OK" not in output.splitlines():
+            fail("账号和部门事务未返回完成标记。请检查候选 MongoDB。")
+        sample = next((u for u in users if u["status"] == "active" and
+                       re.fullmatch(r"u[0-9]+", u["username"])), None)
+        if sample is None:
+            sample = next((u for u in users if u["status"] == "active"), None)
+        if sample:
+            logged_in = self.login(sample["username"], initial_password)
+            if str(logged_in["user"]["team"]["teamId"]) != baseline["teamId"]:
+                fail("迁移样本账号登录后不在目标团队。")
+        save_json(self.path / "validated-members.json",
+                  {"users": len(users), "departments": len(orgs),
+                   "unassigned": sum(u["org"] == "unassigned" for u in users),
+                   "sampleLoginVerified": bool(sample)})
+
+    def rekey_secrets(self):
+        if self.config["old_aes"] == self.config["new_aes"]:
+            return
+        database = self.config["new_mongo"]
+        ciphertexts = self.mongo("glowlink-mongo", database, r"""
+const found = [];
+const names = ['apps','app_versions','system_models','app_system_plugins','system_plugin_tools',
+    'system_plugins','team_installed_plugins','teams','team_model_bindings','users','openapis'];
+function visit(value, path, doc, collection) {
+    if (typeof value === 'string') {
+        if (/^[0-9a-f]{32}:[0-9a-f]+:[0-9a-f]{32}$/i.test(value)) {
+            found.push({collection:collection, id:doc._id.valueOf(), field:path.join('.'), old:value});
+        }
+        return;
+    }
+    if (value && (Array.isArray(value) || value.constructor === Object)) {
+        for (const key of Object.keys(value)) {
+            if (key.includes('.') || key.startsWith('$')) continue;
+            visit(value[key], path.concat([key]), doc, collection);
+        }
+    }
+}
+for (const name of names) {
+    db.getCollection(name).find({}).forEach(doc=>visit(doc, [], doc, name));
+}
+print(JSON.stringify(found));
+""")
+        if not ciphertexts:
+            return
+        print(f"候选发现 {len(ciphertexts)} 个旧格式加密字段，将用新版密钥重新加密。", flush=True)
+        image = load_json(self.file)["services"]["glowlink-app"]["image"]
+        node = r"""
+const crypto=require('crypto');
+const data=JSON.parse(require('fs').readFileSync(0,'utf8'));
+const oldKey=crypto.scryptSync(data.oldKey,'salt',32);
+const newKey=crypto.scryptSync(data.newKey,'salt',32);
+const decrypt=(value,key)=>{
+  const [iv,body,tag]=value.split(':').map(v=>Buffer.from(v,'hex'));
+  const cipher=crypto.createDecipheriv('aes-256-gcm',key,iv);
+  cipher.setAuthTag(tag);
+  return Buffer.concat([cipher.update(body),cipher.final()]);
+};
+for (const row of data.rows) {
+  let value;
+  try { value=decrypt(row.old,oldKey); }
+  catch (e) { decrypt(row.old,newKey); row.next=row.old; continue; }
+  const iv=crypto.randomBytes(16);
+  const cipher=crypto.createCipheriv('aes-256-gcm',newKey,iv);
+  const encrypted=Buffer.concat([cipher.update(value),cipher.final()]);
+  row.next=[iv,encrypted,cipher.getAuthTag()].map(x=>x.toString('hex')).join(':');
+}
+process.stdout.write(JSON.stringify(data.rows));
+"""
+        rewritten = run(
+            ["docker", "run", "--rm", "-i", "--network", "none", "--read-only", "--pull", "never",
+             "--entrypoint", "node", image, "-e", node],
+            "重新加密历史配置", stdin=json.dumps({
+                "oldKey": self.config["old_aes"], "newKey": self.config["new_aes"], "rows": ciphertexts,
+            }), timeout=900,
+        )
+        code = "const rows=" + rewritten + r""";
+for(const row of rows) {
+    const filter={_id:ObjectId(row.id)};
+    filter[row.field]=row.old;
+    const fields={};
+    fields[row.field]=row.next;
+    const r=db.getCollection(row.collection).updateOne(filter,{$set:fields});
+    if(r.matchedCount!==1) throw Error('Concurrent or missing ciphertext document');
+}
+print(JSON.stringify(rows.length));
+"""
+        if self.mongo("glowlink-mongo", database, code, timeout=900) != len(ciphertexts):
+            fail("未能校验新版数据密钥更新。")
+
+
+def assert_upgrade_result(result, route):
+    """Stop on partial migrations even when the HTTP and envelope code succeeded."""
+    def has_errors(value):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                if key in ("failed", "failedCount", "failedDocuments", "errors", "failures",
+                           "invalidSamples", "skippedResourceCount",
+                           "unknownDocumentCount", "saveApiValidationErrorDocumentCount",
+                           "cleanErrorDocumentCount", "writeBlockedDocumentCount",
+                           "writeErrorDocumentCount") and child:
+                    return True
+                if has_errors(child):
+                    return True
+        if isinstance(value, list):
+            return any(has_errors(item) for item in value)
+        return False
+
+    if has_errors(result):
+        fail(f"{route} 返回了失败、无效或跳过的记录。请先检查该接口的候选报告。")
+
+
+def sha(value):
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def csv_cell(value):
+    return "'" + value if value.lstrip().startswith(("=", "+", "-", "@")) else value
+
+
+def build_account_plan(rows, overrides=None, *, auto_suffix=False):
+    raw_departments = {row["id"]: row for row in rows if row["kind"] == "dept"}
+    departments = {}
+    siblings = set()
+
+    def add_department(ident, parents):
+        if ident in departments:
+            return
+        if ident in parents or ident not in raw_departments:
+            fail("旧部门层级存在环或缺失父部门。")
+        row = raw_departments[ident]
+        parent = row["parent"] if row["parent"] not in ("0", None) else None
+        if parent:
+            add_department(parent, parents | {ident})
+        name = (row["name"] or "").strip()
+        sibling = (parent, name.casefold())
+        if not name or "/" in name or sibling in siblings:
+            fail("旧部门存在空名称、路径分隔符或同级重名，请先处理。")
+        siblings.add(sibling)
+        departments[ident] = {"id": ident, "parent": parent, "name": name}
+
+    for dept in raw_departments:
+        add_department(dept, set())
+    overrides = overrides or {}
+    user_rows = [row for row in rows if row["kind"] == "user"]
+    if overrides.keys() - {row["id"] for row in user_rows}:
+        fail("账号映射文件包含不在迁移范围内的旧用户 ID。")
+    groups = defaultdict(list)
+    usernames = {}
+    for row in user_rows:
+        ident = row["id"]
+        normalized = row["login"].strip().lower()
+        numeric = bool(re.fullmatch(r"[0-9]+", normalized))
+        username = overrides.get(ident, "u" + normalized if numeric else normalized).strip().lower()
+        if not re.fullmatch(r"[a-z][a-z0-9_.-]{0,99}", username) or username == "root":
+            fail(f"旧用户 ID {ident} 的新账号不符合规则，请先处理。")
+        groups[username].append((ident, numeric and ident not in overrides))
+        usernames[ident] = username
+    allocated = set(groups)
+    for username, members in groups.items():
+        if len(members) == 1:
+            continue
+        if not auto_suffix or sum(not numeric for _, numeric in members) > 1:
+            fail("目标账号重名，请核对下列旧用户 ID：" +
+                 "、".join(ident for ident, _ in members))
+        for ident, numeric in members:
+            if not numeric:
+                continue
+            revised = username + "_" + ident
+            if revised in allocated or not re.fullmatch(r"[a-z][a-z0-9_.-]{0,99}", revised):
+                fail(f"旧用户 ID {ident} 的后缀账号仍冲突或超出长度，请指定新账号。")
+            allocated.add(revised)
+            usernames[ident] = revised
+
+    accounts = []
+    unassigned = False
+    for row in user_rows:
+        username = usernames[row["id"]]
+        org = row["dept"] if row["dept"] in departments else "unassigned"
+        unassigned = unassigned or org == "unassigned"
+        legacy = {"userId": row["id"], "deptId": row["dept"], "loginName": row["login"]}
+        email = (row.get("email") or "").strip()
+        phone = (row.get("phone") or "").strip()
+        if len(email) <= 254 and re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+            legacy["email"] = email
+        if re.fullmatch(r"\+?[0-9 -]{5,20}", phone):
+            legacy["phone"] = phone
+        accounts.append({
+            "id": row["id"], "oldLogin": row["login"], "username": username,
+            "name": (row["name"] or "").strip() or username,
+            "oldDept": row["dept"] or "", "org": org,
+            "status": "active" if row["status"] == "0" else "forbidden",
+            "legacy": legacy,
+        })
+    if unassigned:
+        if (None, "待分配".casefold()) in siblings:
+            fail("旧组织已有同名“待分配”部门，请先确认部门映射。")
+        departments["unassigned"] = {"id": "unassigned", "parent": None, "name": "待分配"}
+    return accounts, list(departments.values())
