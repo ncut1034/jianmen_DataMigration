@@ -21,6 +21,19 @@ def preview_ip(value):
     return str(address)
 
 
+def legacy_origin(value):
+    from urllib.parse import urlsplit
+    from migration_compat import origin
+
+    parsed = origin(value)
+    if not parsed:
+        raise argparse.ArgumentTypeError("请输入包含 http:// 或 https:// 的旧版访问地址")
+    parts = urlsplit(value)
+    if parts.username or parts.password or parts.path not in ("", "/") or parts.query or parts.fragment:
+        raise argparse.ArgumentTypeError("旧版访问地址只填写协议、主机和端口")
+    return value
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
@@ -39,7 +52,11 @@ def main():
     parser.add_argument("--preview-port", type=int, help="隔离验收端口，首次运行默认 18080")
     parser.add_argument("--account-map-file", type=Path, help="按旧用户 ID 指定新账号的 JSON 文件")
     parser.add_argument("--model-map-file", type=Path, help="旧知识库嵌入模型名到新版模型名的 JSON 文件")
+    parser.add_argument("--legacy-origin", type=legacy_origin, action="append",
+                        help="额外识别的旧版 HTTP(S) 地址，可重复传入")
     args = parser.parse_args()
+    if args.legacy_origin and args.command != "migrate":
+        parser.error("--legacy-origin 仅用于 migrate 的切换前体检")
     try:
         legacy, target = args.legacy.resolve(), args.target.resolve()
         model_aliases = read_model_map(args.model_map_file) if args.model_map_file else None
@@ -50,7 +67,8 @@ def main():
             from migration_runtime import Migration
             Migration(legacy, target, args.state_dir.resolve(), args.preview_port,
                       args.account_map_file, preview_host=args.preview_host,
-                      ruoyi_jar=args.ruoyi_jar, model_aliases=model_aliases).execute(args.command)
+                      ruoyi_jar=args.ruoyi_jar, model_aliases=model_aliases,
+                      legacy_origins=args.legacy_origin).execute(args.command)
             return 0
         report = inspect(legacy, target, query_data=not args.skip_data, ruoyi_jar=args.ruoyi_jar)
         if model_aliases is not None:

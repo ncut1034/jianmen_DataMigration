@@ -413,7 +413,7 @@ def source_compose_args(path, project):
 
 class Migration:
     def __init__(self, legacy, target, work, port, account_map_file=None, *, preview_host=None,
-                 ruoyi_jar=None, model_aliases=None):
+                 ruoyi_jar=None, model_aliases=None, legacy_origins=None):
         self.legacy = legacy
         self.target = target
         self.work = work
@@ -424,6 +424,7 @@ class Migration:
         self.account_map_file = account_map_file
         self.ruoyi_jar = ruoyi_jar.resolve() if ruoyi_jar is not None else None
         self.model_aliases = model_aliases
+        self.legacy_origins = legacy_origins
         self.ledger = work / "state.json"
         self.backup = work / "backup"
         self.target_seed_backup = work / "target-data.before"
@@ -489,6 +490,8 @@ class Migration:
                     if self.state["phase"] not in ("stopping", "frozen", "validation_pending") or self.state["cutover_started"]:
                         fail("本次候选已完成验证或已切换，模型映射不能再修改。")
                     self.update(model_aliases=self.model_aliases)
+                if self.legacy_origins is not None and not self.state["cutover_started"]:
+                    self.update(legacy_origins=self.legacy_origins)
             self.migrate()
 
     def initialize(self):
@@ -553,6 +556,7 @@ class Migration:
             "target_seed": target_seed,
             "account_overrides": overrides, "account_auto_suffix": auto_suffix and not overrides,
             "model_aliases": self.model_aliases or {},
+            "legacy_origins": self.legacy_origins or [],
             "source_files": capture_files(source_files(self.legacy)),
             "target_files": capture_files(target_files(self.target)),
             "image_ids": report["image_ids"], "attempt": None,
@@ -859,17 +863,27 @@ class Migration:
         mysql = compose_config(self.legacy / "ry/docker-compose-mysql.yml")["services"]["mysql"]
         environment = self.target_compose()["services"]["glowlink-app"]["environment"]
         stage = Stage(path, self.port, stage_config(old, mysql, environment), host=self.preview_host)
-        if self.state["phase"] != "candidate_ready":
+        if self.state["phase"] == "validation_pending":
             stage.up("source-mongo", "source-pg", "source-aiproxy-pg",
                      "source-fastgpt-minio", "source-mysql")
+            stage.wait_mongo("source-mongo", stage.config["old_mongo"])
+            stage.wait_pg("source-pg")
+            stage.wait_pg("source-aiproxy-pg")
+        elif self.state["phase"] == "accounts_pending":
+            stage.up("source-mysql")
         stage.start_validation_gateway()
         return stage
 
     def cutover(self, stage):
         print(f"隔离验收地址：http://{self.preview_host}:{self.port}", flush=True)
         print(f"账号对照表：{stage.path / 'accounts.csv'}（权限 0600）。", flush=True)
+        old = compose_config(self.legacy / SOURCE_COMPOSE_FILES["fastgpt"])
+        mysql = compose_config(self.legacy / SOURCE_COMPOSE_FILES["mysql"])
+        old["services"].update(mysql["services"])
+        report, findings = stage.check_compatibility(old, self.state.get("legacy_origins", []))
         confirm("切换", "请先检查隔离环境中的 root 和迁移用户登录、部门、原文件下载、"
-                "模型调用、知识库检索及代表性工作流。确认后将停止候选并启动正式 Glowlink。",
+                f"模型调用、知识库检索及代表性工作流。请核对体检的 {findings} 项发现：{report}。"
+                "确认后将停止候选并启动正式 Glowlink。",
                 default_continue=False)
         self.assert_source_stopped()
         self.validate_config()
@@ -1981,6 +1995,42 @@ print(JSON.stringify({references:ids.size,images:images}));
         current = self.api(LICENSE_STATUS_ROUTE)
         if not current["status"]["isValid"]:
             fail(f"候选 {version} 无法读取或验证已激活的新版授权，迁移已暂停。")
+
+    def check_compatibility(self, old, extra_origins):
+        from migration_compat import (
+            SCAN, CHANNEL_SQL, add_probe_findings, build_report, image_samples,
+            legacy_addresses, probe_endpoints,
+        )
+
+        print("正在检查候选模型渠道、DNS、旧地址和图片链接。", flush=True)
+        path = self.path / "compatibility.json"
+        report = {"status": "checking"}
+        save_json(path, report)
+        try:
+            inventory = self.mongo("glowlink-mongo", self.config["new_mongo"], SCAN, timeout=1800)
+            raw_channels = self.exec("glowlink-aiproxy-pg", "sh", "-ec", PG_CMD +
+                                     'exec psql -X -w -U "$POSTGRES_USER" -d "$POSTGRES_DB" '
+                                     '-At -v ON_ERROR_STOP=1', stdin=CHANNEL_SQL)
+            origins, old_names = legacy_addresses(old, self.host, extra_origins)
+            details, targets = build_report(inventory, json.loads(raw_channels), origins, old_names)
+            report.update(details)
+            save_json(path, report)
+            probes = []
+            for caller, endpoints in targets.items():
+                print(f"从候选 {caller} 探测 {len(endpoints)} 个地址。", flush=True)
+                probes.extend(probe_endpoints(self, caller, endpoints))
+            add_probe_findings(report, probes)
+            image_samples(report, lambda route: endpoint(
+                self.port, route, timeout=8, host=self.host, sample_size=512))
+        except (PreflightError, ValueError) as exc:
+            detail = str(exc) if isinstance(exc, PreflightError) else "候选返回的体检数据格式无效。"
+            report.update(status="failed", checkError=detail)
+            save_json(path, report)
+            fail(f"候选兼容性体检未完成。报告：{path}。")
+        report["status"] = "completed"
+        save_json(path, report)
+        print(f"候选兼容性体检完成，{len(report['findings'])} 项发现。报告：{path}", flush=True)
+        return path, len(report["findings"])
 
     def install_accounts(self, users, orgs, baseline, initial_password):
         if not users and not orgs:

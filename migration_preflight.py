@@ -67,7 +67,7 @@ def read_model_map(path):
     return aliases
 
 
-def endpoint(port, route, data=None, headers=None, timeout=20, *, host=LOCALHOST):
+def endpoint(port, route, data=None, headers=None, timeout=20, *, host=LOCALHOST, sample_size=None):
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *args, **kwargs):
             return None
@@ -80,6 +80,8 @@ def endpoint(port, route, data=None, headers=None, timeout=20, *, host=LOCALHOST
         headers={"Content-Type": "application/json", **(headers or {})},
     )
     with opener.open(request, timeout=timeout) as response:
+        if sample_size is not None:
+            return response.headers.get_content_type(), len(response.read(sample_size))
         return response.read()
 
 
