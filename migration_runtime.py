@@ -385,24 +385,35 @@ def container_stop(names, *, storage=True):
             fail(f"容器 {item['Name']} 未正常关闭。请检查后执行回滚，重新生成一致性备份。")
 
 
+def mongo_stopped_cleanly(container):
+    state = json.loads(run(["docker", "inspect", "--format", "{{json .State}}", container],
+                           f"检查 MongoDB 容器 {container} 的关停状态"))
+    if state["Running"]:
+        return False
+    if state["Status"] != "exited" or state["OOMKilled"] or state["ExitCode"] != 0:
+        fail(f"MongoDB 容器 {container} 未正常关停（状态 {state['Status']}，"
+             f"退出码 {state['ExitCode']}，OOM={state['OOMKilled']}）。请检查容器日志。")
+    return True
+
+
 def stop_mongo(container):
-    # The supplied Mongo entrypoint starts mongod under a shell. Request
-    # shutdown from MongoDB so its journal is flushed before copying the bind mount.
-    subprocess.run(
-        ["docker", "exec", container, "sh", "-ec", MONGO_CLI + ' --eval "$2"',
-         "mongo", "admin", "db.adminCommand({shutdown:1,timeoutSecs:60})"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90, check=False,
-    )
+    # Ask mongod to flush its journal. Docker's exec client can outlive mongod.
+    try:
+        subprocess.run(
+            ["docker", "exec", container, "sh", "-ec", MONGO_CLI + ' --eval "$2"',
+             "mongo", "admin", "db.adminCommand({shutdown:1,timeoutSecs:60})"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        print(f"MongoDB 容器 {container} 的关停命令等待了 90 秒，继续检查容器状态。", flush=True)
+    except OSError:
+        fail(f"无法向 MongoDB 容器 {container} 发送关停命令。")
     until = time.monotonic() + 90
     while time.monotonic() < until:
-        state = json.loads(run(["docker", "inspect", "--format", "{{json .State}}", container],
-                               "检查 MongoDB 关停状态"))
-        if not state["Running"]:
-            if state["OOMKilled"] or state["ExitCode"] != 0:
-                fail("MongoDB 未正常关停，请检查容器日志。")
+        if mongo_stopped_cleanly(container):
             return
         time.sleep(2)
-    fail("MongoDB 未在预期时间内完成安全关停。")
+    fail(f"等待 MongoDB 容器 {container} 安全关停超时（90 秒）。")
 
 
 def restart_policies(groups):
@@ -627,6 +638,9 @@ class Migration:
                 stop_mongo(mongo_name)
                 names.remove(mongo_name)
             container_stop(names, storage=storage)
+        mongo = groups["fastgpt"].get("mongo", {})
+        if mongo.get("state") == "running" and not mongo_stopped_cleanly(mongo["container"]):
+            fail(f"旧版 MongoDB 容器 {mongo['container']} 仍在运行。")
         mysql_name = groups["mysql"]["mysql"]["container"]
         if mysql_name in running:
             container_stop([mysql_name])
