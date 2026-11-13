@@ -1,5 +1,46 @@
+# Python 缓存与本地虚拟环境
 __pycache__/
 *.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+/.venv/
+/venv/
+
+# 离线镜像包与下载中间文件，校验清单继续纳入版本管理
+/offline/*.tar
 /offline/*.tar.gz
 /offline/*.partial
+/offline/*.tmp
+
+# 客户材料与本地迁移产物
 /客户测试提供/
+/jianmen-migration-state*/
+/jianmen-*-evidence/
+/jm-*/
+/backup/
+/backup-partial-*/
+/rolled-back-data-*/
+/target-data.before/
+state.json
+accounts.csv
+target-activation.json
+target.env.before
+source-*-images.json
+*.log
+*.dump
+*.archive.gz
+*.http-error
+
+# 本地环境配置和凭据
+.env
+.env.*
+!.env.example
+!.env.sample
+*.pem
+*.key
+
+# 编辑器和系统生成的文件
+/.idea/
+/.vscode/
+.DS_Store
