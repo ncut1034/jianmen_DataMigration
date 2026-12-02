@@ -36,6 +36,7 @@ from migration_preflight import (
     validate_stage_template,
 )
 from migration_output import message, section, show_compatibility, show_preflight, show_upgrade_preview
+from migration_tables import convert_html_tables
 
 
 EARLY_COMMUNITY = ("initv4132", "initv4141", "initv4143", "initv4144",
@@ -622,7 +623,8 @@ def inspect_migration(legacy, target, *, work=DEFAULT_STATE_DIR, port=DEFAULT_PR
 
 class Migration:
     def __init__(self, legacy, target, work, port, account_map_file=None, *, preview_host=None,
-                 ruoyi_jar=None, model_aliases=None, legacy_origins=None, retained_embeddings=None):
+                 ruoyi_jar=None, model_aliases=None, legacy_origins=None, retained_embeddings=None,
+                 convert_html_tables=False):
         self.legacy = legacy
         self.target = target
         self.work = work
@@ -635,6 +637,7 @@ class Migration:
         self.model_aliases = model_aliases
         self.legacy_origins = legacy_origins
         self.retained_embeddings = sorted(set(retained_embeddings)) if retained_embeddings else None
+        self.convert_html_tables = convert_html_tables
         self.ledger = work / "state.json"
         self.backup = work / "backup"
         self.target_seed_backup = work / "target-data.before"
@@ -710,6 +713,10 @@ class Migration:
                     self.update(retained_embeddings=self.retained_embeddings)
                 if self.legacy_origins is not None and not self.state["cutover_started"]:
                     self.update(legacy_origins=self.legacy_origins)
+                if self.convert_html_tables and not self.state.get("convert_html_tables"):
+                    if self.state["cutover_started"] or self.state["phase"] in ("accepted", "rolling_back", "rolled_back"):
+                        fail("该迁移已进入切换或回滚，表格转换只能在切换前启用。")
+                    self.update(convert_html_tables=True)
             self.migrate()
 
     def initialize(self):
@@ -764,6 +771,7 @@ class Migration:
             "model_aliases": self.model_aliases or {},
             "retained_embeddings": self.retained_embeddings or [],
             "legacy_origins": self.legacy_origins or [],
+            "convert_html_tables": self.convert_html_tables,
             "source_files": capture_files(source_files(self.legacy)),
             "target_files": capture_files(target_files(self.target)),
             "image_ids": report["image_ids"], "attempt": None,
@@ -1089,6 +1097,9 @@ class Migration:
         return stage
 
     def cutover(self, stage):
+        if self.state.get("convert_html_tables"):
+            section("知识库表格转换")
+            stage.convert_dataset_tables()
         old = compose_config(self.legacy / SOURCE_COMPOSE_FILES["fastgpt"])
         mysql = compose_config(self.legacy / SOURCE_COMPOSE_FILES["mysql"])
         old["services"].update(mysql["services"])
@@ -2186,6 +2197,94 @@ print(JSON.stringify(fileRows.map(row=>String(row.fileId || ''))));
                   "channels": int(channel_source[0])}
         save_json(self.path / "validated-resources.json",
                   {**after, **counts, **legacy_images, "verifiedDatasetObjects": len(keys)})
+
+    def convert_dataset_tables(self):
+        self.up("source-mongo")
+        self.wait_mongo("source-mongo", self.config["old_mongo"])
+        path = self.path / "dataset-table-conversion.json"
+        plan = self.path / "dataset-table-plan.jsonl"
+        read_page = r"""
+const table = /<table\b/i;
+const query = {$or:[{q:table},{a:table}]};
+if (last) query._id = {$gt:ObjectId(last)};
+const rows = db.dataset_datas.find(query, {datasetId:1,collectionId:1,q:1,a:1})
+    .sort({_id:1}).limit(32).map(row => {
+        const fields = {};
+        for (const field of ['q','a']) {
+            if (typeof row[field] === 'string' && table.test(row[field])) {
+                fields[field] = row[field].length > 262144 ? null : row[field];
+            }
+        }
+        return {id:row._id.valueOf(),datasetId:String(row.datasetId),
+                collectionId:String(row.collectionId),fields};
+    });
+print(JSON.stringify(rows));
+"""
+        apply_page = r"""
+const skipped = [];
+for (const {id, field, before, after} of changes) {
+    const query = {_id:ObjectId(id)};
+    const filter = Object.assign({}, query, {$expr:{$eq:[`$${field}`,{$literal:before}]}});
+    db.dataset_datas.updateOne(filter, {$set:{[field]:after}},
+                             {collation:{locale:'simple'},writeConcern:{w:'majority'}});
+    const row = db.dataset_datas.findOne(query, {[field]:1});
+    if (!row || row[field] !== after) skipped.push({id,field});
+}
+print(JSON.stringify(skipped));
+"""
+        if not plan.is_file():
+            temporary = plan.with_suffix(".tmp")
+            last = None
+            with timed_task("扫描候选知识库的 HTML 表格"), temporary.open("w", encoding="utf-8") as out:
+                while True:
+                    rows = self.mongo("glowlink-mongo", self.config["new_mongo"],
+                                      "const last=" + json.dumps(last) + ";\n" + read_page,
+                                      timeout=1800, operation="分页读取候选知识库切片")
+                    if not rows:
+                        break
+                    changes = []
+                    skipped = []
+                    for row in rows:
+                        location = {key: row[key] for key in ("id", "datasetId", "collectionId")}
+                        for field, text in row["fields"].items():
+                            if text is None:
+                                skipped.append(dict(location, field=field, reason="field_too_large"))
+                                continue
+                            converted, count, reasons = convert_html_tables(text)
+                            skipped.extend(dict(location, field=field, reason=reason) for reason in reasons)
+                            if count:
+                                changes.append(dict(location, field=field, before=text, after=converted, count=count))
+                    out.write(json.dumps({"slices": len(rows), "changes": changes, "skipped": skipped}) + "\n")
+                    last = rows[-1]["id"]
+                out.flush()
+                os.fsync(out.fileno())
+            temporary.replace(plan)
+            sync_dir(plan.parent)
+        report = {"slices": 0, "fields": 0, "tables": 0, "skipped": []}
+        with timed_task("转换并复核候选表格", measure=lambda: f"已核对 {report['slices']} 个切片"), \
+                plan.open(encoding="utf-8") as entries:
+            for line in entries:
+                batch = json.loads(line)
+                changes = batch["changes"]
+                report["skipped"].extend(batch["skipped"])
+                if changes:
+                    output = self.exec("glowlink-mongo", "sh", "-ec", MONGO_SCRIPT_CLI, "mongo",
+                                       self.config["new_mongo"], timeout=1800, operation="更新并复核候选表格",
+                                       stdin="const changes=" + json.dumps(changes) + ";\n" + apply_page)
+                    changed = {(row["id"], row["field"]) for row in json.loads(output.strip().splitlines()[-1])}
+                    for row in changes:
+                        if (row["id"], row["field"]) in changed:
+                            location = {key: row[key] for key in ("id", "datasetId", "collectionId", "field")}
+                            report["skipped"].append(dict(location, reason="candidate_changed"))
+                        else:
+                            report["fields"] += 1
+                            report["tables"] += row["count"]
+                report["slices"] += batch["slices"]
+        self.validate_legacy_dataset_images()
+        save_json(path, report)
+        message(f"已核对 {report['slices']} 个切片，{report['tables']} 张表格已转为 Markdown。报告 {path}。", "完成")
+        if report["skipped"]:
+            message(f"有 {len(report['skipped'])} 处未转换，切片位置和原因见报告。", "警告")
 
     def validate_legacy_dataset_images(self):
         # ObjectId URLs are still served from MongoDB's images collection.

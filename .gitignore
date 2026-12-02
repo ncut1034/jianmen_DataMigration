@@ -24,6 +24,8 @@ __pycache__/
 /target-data.before/
 state.json
 accounts.csv
+dataset-table-plan.jsonl
+dataset-table-plan.tmp
 target-activation.json
 target.env.before
 source-*-images.json
