@@ -35,7 +35,7 @@ from migration_preflight import (
     resolve_ruoyi_jar, run, ruoyi_processes, source_compose_file, unit_state, user_limit_error,
     validate_stage_template,
 )
-from migration_output import message, section, show_compatibility, show_preflight, show_upgrade_preview
+from migration_output import message, safe_text, section, show_compatibility, show_preflight, show_upgrade_preview
 from migration_tables import convert_html_tables
 
 
@@ -540,6 +540,10 @@ def read_account_map(path):
 
 def inspect_migration(legacy, target, *, work=DEFAULT_STATE_DIR, port=DEFAULT_PREVIEW_PORT,
                       host=LOCALHOST, query_data=True, ruoyi_jar=None, account_overrides=None):
+    for name in ("dataset_file_refs.js", "migrate_members.js", "workflow_settings.js"):
+        bundled = Path(__file__).with_name(name)
+        if not bundled.is_file() or not os.access(bundled, os.R_OK):
+            fail(f"迁移脚本目录缺少文件或不可读：{bundled}。")
     report = inspect(legacy, target, query_data=query_data, ruoyi_jar=ruoyi_jar)
     blockers = report["needs_review"]
     state = report["state_directory"] = {"path": str(work), "exists": work.is_dir()}
@@ -1097,6 +1101,7 @@ class Migration:
         return stage
 
     def cutover(self, stage):
+        workflow_findings = stage.preserve_workflow_settings()
         stage.remove_legacy_team_balance()
         if self.state.get("convert_html_tables"):
             section("知识库表格转换")
@@ -1108,9 +1113,11 @@ class Migration:
         section("隔离候选验收")
         message(f"http://{self.preview_host}:{self.port}", "验收地址")
         print(f"账号对照表：{stage.path / 'accounts.csv'}（权限 0600）。", flush=True)
+        workflow_review = (f"请先核对 {workflow_findings} 处工作流设置差异。"
+                           if workflow_findings else "")
         confirm("切换", "请先检查隔离环境中的 root 和迁移用户登录、部门、原文件下载、"
                 f"模型调用、知识库检索及代表性工作流。请核对体检的 {findings} 项发现：{report}。"
-                "确认后将停止候选并启动正式 Glowlink。",
+                f"{workflow_review}确认后将停止候选并启动正式 Glowlink。",
                 default_continue=False)
         section("正式切换")
         self.assert_source_stopped()
@@ -2211,6 +2218,60 @@ print(JSON.stringify(result.modifiedCount));
 """, operation="移除并复核候选团队的旧余额字段")
         if removed:
             message("已移除候选团队的旧钱包余额字段。", "完成")
+
+    def preserve_workflow_settings(self):
+        section("核对工作流节点配置")
+        self.up("source-mongo")
+        self.wait_mongo("source-mongo", self.config["old_mongo"])
+        transform = Path(__file__).with_name("workflow_settings.js").read_text(encoding="utf-8")
+        read_page = r"""
+const query = {[field]:{$type:'array'}};
+if (last) query._id = {$gt:ObjectId(last)};
+const projection = {_id:1, appId:1, name:1, [field + '.nodeId']:1, [field + '.flowNodeType']:1,
+                    [field + '.inputs']:1, [field + '.catchError']:1};
+const rows = db.getCollection(collection).find(query, projection).sort({_id:1}).limit(8).map(doc => ({
+    id:doc._id.valueOf(), appId:doc.appId ? String(doc.appId) : null, name:doc.name || null,
+    nodes:field.split('.').reduce((value,key) => value[key], doc)
+}));
+print(JSON.stringify(rows));
+"""
+        report = {"documents": 0, "nodes": 0, "fields": 0, "updated": 0, "review": []}
+        with timed_task("对照旧版与候选工作流", measure=lambda: f"已核对 {report['nodes']} 个节点"):
+            for collection, field in (("apps", "modules"), ("app_versions", "nodes"),
+                                      ("app_templates", "workflow.nodes"), ("app_templates", "workflow.modules")):
+                context = f"const collection={json.dumps(collection)}, field={json.dumps(field)};\n"
+                last = None
+                while True:
+                    rows = self.mongo("source-mongo", self.config["old_mongo"],
+                                      context + "const last=" + json.dumps(last) + ";\n" + read_page,
+                                      timeout=1800, operation=f"读取旧工作流 {collection}")
+                    if not rows:
+                        break
+                    output = self.exec("glowlink-mongo", "sh", "-ec", MONGO_SCRIPT_CLI, "mongo",
+                                       self.config["new_mongo"], timeout=1800,
+                                       operation=f"保留候选工作流设置 {collection}",
+                                       stdin=context + "const rows=" + json.dumps(rows) + ";\n" + transform)
+                    batch = json.loads(output.strip().splitlines()[-1])
+                    for key in ("documents", "nodes", "fields", "updated"):
+                        report[key] += batch[key]
+                    report["review"].extend(batch["review"])
+                    last = rows[-1]["id"]
+        path = self.path / "workflow-settings.json"
+        save_json(path, report)
+        message(f"核对了 {report['documents']} 条工作流记录、{report['nodes']} 个节点，"
+                f"补齐或恢复 {report['fields']} 个配置字段。原始报告 {path}。", "完成")
+        if report["review"]:
+            message(f"有 {len(report['review'])} 处旧节点配置需要验收时人工核对。", "警告")
+            reasons = {"workflow_missing": "找不到对应工作流", "node_missing_or_ambiguous": "找不到唯一对应节点",
+                       "node_structure_changed": "节点结构已改变", "input_structure_changed": "输入结构已改变",
+                       "input_ambiguous": "输入名称重复",
+                       "review_input_value": "该输入需现场确认"}
+            for row in report["review"]:
+                label = row["app"] or row["appId"] or ""
+                print(f"  - {safe_text(label)} · {row['collection']} {row['documentId']} · "
+                      f"节点 {safe_text(row['nodeId'] or '—')} · 字段 {safe_text(row['field'])} · "
+                      f"{reasons[row['reason']]}", flush=True)
+        return len(report["review"])
 
     def convert_dataset_tables(self):
         self.up("source-mongo")
