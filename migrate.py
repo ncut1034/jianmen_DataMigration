@@ -9,6 +9,7 @@ import subprocess
 import sys
 
 from migration_preflight import LOCALHOST, PreflightError, read_model_map
+from migration_output import message, show_preflight, show_preflight_problem
 from migration_runtime import (
     DEFAULT_PREVIEW_PORT, DEFAULT_STATE_DIR, error_detail, inspect_migration, read_account_map,
 )
@@ -48,6 +49,7 @@ def main():
     parser.add_argument("--target", type=Path, default=Path("/opt/jianmen-deploy"))
     parser.add_argument("--ruoyi-jar", type=Path, help="旧版若依实际启动的 JAR 路径")
     parser.add_argument("--skip-data", action="store_true", help="跳过旧版数据库盘点")
+    parser.add_argument("--json", action="store_true", help="inspect 输出原始 JSON，供自动化使用")
     parser.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR,
                         help="冷备和迁移状态目录")
     parser.add_argument("--preview-host", type=preview_ip,
@@ -68,6 +70,8 @@ def main():
         parser.error("验收端口必须在 1024 至 65535 之间")
     if args.command != "inspect" and args.skip_data:
         parser.error("--skip-data 仅用于 inspect")
+    if args.command != "inspect" and args.json:
+        parser.error("--json 仅用于 inspect")
     try:
         legacy, target = args.legacy.resolve(), args.target.resolve()
         model_aliases = read_model_map(args.model_map_file) if args.model_map_file else None
@@ -86,17 +90,23 @@ def main():
             account_overrides=read_account_map(args.account_map_file))
         if model_aliases is not None:
             report["embedding_model_aliases"] = model_aliases
-        print(json.dumps(report, ensure_ascii=False, indent=2))
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            show_preflight(report)
         return 2 if report["needs_review"] else 0
     except (PreflightError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
-        print(f"{args.command} 失败：{error_detail(exc)}", file=sys.stderr)
+        if args.command == "inspect":
+            show_preflight_problem(error_detail(exc), stream=sys.stderr)
+        else:
+            message(f"{args.command} 失败：{error_detail(exc)}", "错误", stream=sys.stderr)
         if args.command == "migrate":
             print(f"如已停机，使用相同路径参数执行 rollback 或核实后重试 migrate。"
                   f" 状态目录：{args.state_dir}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
-        print(f"已中断。状态目录：{args.state_dir}。请用相同参数继续原命令；"
-              "如需恢复旧服务，可执行 rollback。", file=sys.stderr)
+        message(f"已中断。状态目录：{args.state_dir}。请用相同参数继续原命令。"
+                "如需恢复旧服务，可执行 rollback。", "警告", stream=sys.stderr)
         return 130
 
 

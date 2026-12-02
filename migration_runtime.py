@@ -35,6 +35,7 @@ from migration_preflight import (
     resolve_ruoyi_jar, run, ruoyi_processes, source_compose_file, unit_state, user_limit_error,
     validate_stage_template,
 )
+from migration_output import message, section, show_compatibility, show_preflight, show_upgrade_preview
 
 
 EARLY_COMMUNITY = ("initv4132", "initv4141", "initv4143", "initv4144",
@@ -245,9 +246,9 @@ def timed_task(label, *, measure=None, interval=PROGRESS_INTERVAL):
 
     def heartbeat():
         while not completed.wait(interval):
-            print(f"{label}进行中，已用 {elapsed_time(start)}{measured_progress()}。", flush=True)
+            message(f"{label}，已用 {elapsed_time(start)}{measured_progress()}。", "进度")
 
-    print(f"开始{label}。", flush=True)
+    message(f"{label}。", "开始")
     watcher = threading.Thread(target=heartbeat, daemon=True)
     watcher.start()
     try:
@@ -260,7 +261,7 @@ def timed_task(label, *, measure=None, interval=PROGRESS_INTERVAL):
     finally:
         completed.set()
         watcher.join()
-    print(f"{label}完成，耗时 {elapsed_time(start)}{measured_progress()}。", flush=True)
+    message(f"{label}，耗时 {elapsed_time(start)}{measured_progress()}。", "完成")
 
 
 def checked_process(args, *, timeout, stdin=None, stdout=None, stderr=None):
@@ -299,7 +300,8 @@ def confirm(label, message, *, default_continue=True):
     prompt = (f"[回车/1 {label}，2 暂停] " if default_continue
               else f"[1 {label}，2 暂停，回车继续等待] ")
     discard_pending_input()
-    print("\n" + message, flush=True)
+    section(f"请确认 · {label}", minor=True)
+    print(message, flush=True)
     while True:
         try:
             response = input(prompt).strip()
@@ -711,15 +713,17 @@ class Migration:
             self.migrate()
 
     def initialize(self):
+        section("迁移预检")
         overrides = read_account_map(self.account_map_file)
         report = inspect_migration(self.legacy, self.target, work=self.work, port=self.port,
                                    host=self.preview_host, ruoyi_jar=self.ruoyi_jar,
                                    account_overrides=overrides)
         blockers = report["needs_review"]
         if blockers:
-            fail("预检需要处理：" + "；".join(blockers))
+            show_preflight(report, for_migration=True)
+            fail("预检有阻塞，旧服务未停机。请按上方提示处理后重试。")
         for warning in report["warnings"]:
-            print(warning, flush=True)
+            message(warning, "警告")
         old = report["source_containers"]
         units = report["source_units"]
         if any(details["UnitFileState"] not in ("enabled", "enabled-runtime", "disabled", "")
@@ -1019,6 +1023,7 @@ class Migration:
         source_images = self.source_image_ids()
         self.pin_source_images(source_images)
         if self.state["phase"] in ("validation_pending", "accounts_pending", "candidate_ready"):
+            section("恢复候选校验与验收")
             self.assert_source_stopped()
             stage = self.resume_stage()
             if self.state["phase"] != "candidate_ready":
@@ -1027,9 +1032,11 @@ class Migration:
             self.cutover(stage)
             return
         if self.state["phase"] == "stopping":
+            section("停止新旧服务")
             self.verify_source_images(source_images, require_running=False)
             self.stop_initialized_target()
             self.quiesce()
+        section("源数据冷备")
         self.ensure_backup()
         available = shutil.disk_usage(self.work).free
         required = self.state["source_bytes"] * 3 + GIB
@@ -1042,7 +1049,7 @@ class Migration:
             confirm("重试", "上次候选数据将保留供检查。重试会从已验证的冷备创建独立候选。")
             if (previous_path / "compose.json").is_file():
                 Stage(previous_path).quiet_shutdown()
-        print("从冷备建立隔离候选，导入账户，执行数据升级并核对结果。", flush=True)
+        section("建立隔离候选")
         if initial_password is None:
             initial_password = read_initial_password()
         attempt = "jm-" + secrets.token_hex(6)
@@ -1082,16 +1089,18 @@ class Migration:
         return stage
 
     def cutover(self, stage):
-        print(f"隔离验收地址：http://{self.preview_host}:{self.port}", flush=True)
-        print(f"账号对照表：{stage.path / 'accounts.csv'}（权限 0600）。", flush=True)
         old = compose_config(self.legacy / SOURCE_COMPOSE_FILES["fastgpt"])
         mysql = compose_config(self.legacy / SOURCE_COMPOSE_FILES["mysql"])
         old["services"].update(mysql["services"])
         report, findings = stage.check_compatibility(old, self.state.get("legacy_origins", []))
+        section("隔离候选验收")
+        message(f"http://{self.preview_host}:{self.port}", "验收地址")
+        print(f"账号对照表：{stage.path / 'accounts.csv'}（权限 0600）。", flush=True)
         confirm("切换", "请先检查隔离环境中的 root 和迁移用户登录、部门、原文件下载、"
                 f"模型调用、知识库检索及代表性工作流。请核对体检的 {findings} 项发现：{report}。"
                 "确认后将停止候选并启动正式 Glowlink。",
                 default_continue=False)
+        section("正式切换")
         self.assert_source_stopped()
         self.validate_config()
         verify_copy(self.legacy / "data", self.backup / "fastgpt")
@@ -1128,6 +1137,7 @@ class Migration:
         self.accept()
 
     def accept(self):
+        section("正式环境验收")
         host, port = gateway_endpoint(self.target_compose())
         route = LICENSE_STATUS_ROUTE
         wait_http(port, route, 480, host=host)
@@ -1142,6 +1152,7 @@ class Migration:
     def rollback(self):
         if self.state is None:
             fail("该状态目录没有迁移记录。")
+        section("回滚旧版")
         if self.state["phase"] == "rolled_back":
             self.verify_legacy_dataset_files()
             print("该迁移已回滚，旧版知识库文件引用已检查。", flush=True)
@@ -1757,11 +1768,11 @@ class Stage:
         stem = route.replace("/", "-")
         args = dict(body or {})
         preview = self.upgrade(route, dict(args, dryRun=True), stem + "-preview", old_key=old_key)
+        show_upgrade_preview(stem, preview, self.path / (stem + "-preview.json"))
         assert_upgrade_result(preview, route)
         if needed is not None and not needed(preview):
             return preview
-        print(f"{stem} 预检通过，继续更新候选。报告：{self.path / (stem + '-preview.json')}。",
-              flush=True)
+        message(f"{stem} 预检通过，继续更新候选。", "完成")
         result = self.upgrade(route, dict(args, dryRun=False), stem + "-apply", old_key=old_key)
         assert_upgrade_result(result, route)
         return result
@@ -1801,6 +1812,7 @@ print(JSON.stringify(totals));
                 "source-mysql", "glowlink-mongo", "glowlink-vector", "glowlink-aiproxy-pg",
                 "glowlink-minio", "glowlink-redis")
         self.restore_stores()
+        section("升级候选数据结构")
         baseline = self.resource_state("source-mongo", self.config["old_mongo"])
         if baseline["customSystemTools"]:
             fail("旧版含自定义系统工具，需要先制定独立的工具迁移方案。")
@@ -1835,6 +1847,7 @@ print(JSON.stringify(totals));
     def finish(self, migration, initial_password):
         baseline = load_json(self.path / "source-resources.json")
         if migration.state["phase"] == "validation_pending":
+            section("校验候选数据与模型绑定")
             candidate = self.resource_state("glowlink-mongo", self.config["new_mongo"])
             self.check_resource_identity(baseline, candidate)
             aliases = migration.state.get("model_aliases", {})
@@ -1850,6 +1863,7 @@ print(JSON.stringify(totals));
             self.validate_vector_models(baseline, aliases, retained=retained)
             self.validate_resources(baseline)
             migration.update(phase="accounts_pending")
+        section("导入并验证若依账号")
         self.wait("源 MySQL 副本", lambda: self.exec(
             "source-mysql", "sh", "-ec", MYSQL_CLI, "mysql", self.config["mysql"],
             stdin="SELECT 1;").strip() == "1")
@@ -2057,7 +2071,7 @@ try {
         self.probe_mapped_embeddings(report, path)
         disabled = sum(row["retainedDisabled"] for row in rows)
         if disabled:
-            print(f"按显式配置保留 {disabled} 个知识库的原停用模型。检索仍需可用模型渠道。", flush=True)
+            message(f"按显式配置保留 {disabled} 个知识库的原停用模型。检索仍需可用模型渠道。", "警告")
         print(f"已校验 {len(rows)} 个知识库的嵌入模型绑定。报告：{path}", flush=True)
 
     def probe_mapped_embeddings(self, report, path):
@@ -2291,7 +2305,7 @@ print(JSON.stringify({references:ids.size,images:images}));
             fail(f"候选兼容性体检未完成。报告：{path}。")
         report["status"] = "completed"
         save_json(path, report)
-        print(f"候选兼容性体检完成，{len(report['findings'])} 项发现。报告：{path}", flush=True)
+        show_compatibility(report, path)
         return path, len(report["findings"])
 
     def install_accounts(self, users, orgs, baseline, initial_password):
