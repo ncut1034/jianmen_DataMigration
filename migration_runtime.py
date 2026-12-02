@@ -1097,6 +1097,7 @@ class Migration:
         return stage
 
     def cutover(self, stage):
+        stage.remove_legacy_team_balance()
         if self.state.get("convert_html_tables"):
             section("知识库表格转换")
             stage.convert_dataset_tables()
@@ -2197,6 +2198,19 @@ print(JSON.stringify(fileRows.map(row=>String(row.fileId || ''))));
                   "channels": int(channel_source[0])}
         save_json(self.path / "validated-resources.json",
                   {**after, **counts, **legacy_images, "verifiedDatasetObjects": len(keys)})
+
+    def remove_legacy_team_balance(self):
+        team_id = load_json(self.path / "source-resources.json")["teamId"]
+        removed = self.mongo("glowlink-mongo", self.config["new_mongo"],
+                             "const team=ObjectId(" + json.dumps(team_id) + ");\n" + """
+const result = db.teams.updateOne({_id:team}, {$unset:{balance:''}}, {writeConcern:{w:'majority'}});
+if (result.matchedCount !== 1 || !db.teams.findOne({_id:team,balance:{$exists:false}}, {_id:1})) {
+    throw Error('Cannot verify removal of legacy team balance');
+}
+print(JSON.stringify(result.modifiedCount));
+""", operation="移除并复核候选团队的旧余额字段")
+        if removed:
+            message("已移除候选团队的旧钱包余额字段。", "完成")
 
     def convert_dataset_tables(self):
         self.up("source-mongo")
