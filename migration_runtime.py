@@ -35,9 +35,12 @@ from migration_preflight import (
     resolve_ruoyi_jar, run, ruoyi_processes, source_compose_file, unit_state, user_limit_error,
     validate_stage_template,
 )
-from migration_output import message, safe_text, section, show_compatibility, show_preflight, show_upgrade_preview
+from migration_output import (message, safe_text, section, show_compatibility, show_model_routes,
+                              show_preflight, show_upgrade_preview)
 from migration_tables import convert_html_tables
 from migration_ownership import ownership_plan
+from migration_networks import (CALLERS, OVERLAY, configured_networks, container_networks, model_endpoints,
+                                network_overlay, patched_run_script, plan_routes, validate_requested_networks)
 
 
 EARLY_COMMUNITY = ("initv4132", "initv4141", "initv4143", "initv4144",
@@ -377,6 +380,21 @@ def load_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def write_run_script(path, content, mode):
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".jianmen-run-", delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            handle.write(content)
+            os.fchmod(handle.fileno(), mode)
+            handle.flush()
+            os.fsync(handle.fileno())
+            temporary.replace(path)
+            sync_dir(path.parent)
+        finally:
+            if temporary.exists():
+                temporary.unlink()
+
+
 def capture_files(paths):
     return {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths
             if path.is_file()}
@@ -539,14 +557,42 @@ def read_account_map(path):
     return overrides
 
 
+def discover_model_routes(sources, target, endpoints, requested, previous=()):
+    if not endpoints:
+        return []
+    services = sources["fastgpt"]
+    callers = {caller: services.get(legacy, {}).get("container") for caller, legacy in CALLERS.items()}
+    stopping = {row.get("container") for group in sources.values() for row in group.values()}
+    configured = configured_networks(target)
+    return plan_routes(endpoints, container_networks(), callers, stopping, requested, configured, previous)
+
+
 def inspect_migration(legacy, target, *, work=DEFAULT_STATE_DIR, port=DEFAULT_PREVIEW_PORT,
-                      host=LOCALHOST, query_data=True, ruoyi_jar=None, account_overrides=None):
+                      host=LOCALHOST, query_data=True, ruoyi_jar=None, account_overrides=None,
+                      model_networks=None):
     for name in ("dataset_file_refs.js", "migrate_members.js", "workflow_settings.js", "migrate_ownership.js"):
         bundled = Path(__file__).with_name(name)
         if not bundled.is_file() or not os.access(bundled, os.R_OK):
             fail(f"迁移脚本目录缺少文件或不可读：{bundled}。")
     report = inspect(legacy, target, query_data=query_data, ruoyi_jar=ruoyi_jar)
     blockers = report["needs_review"]
+    requested = sorted(set(model_networks or ()))
+    validate_requested_networks(requested)
+    report["model_network_routes"] = []
+    if query_data:
+        services = report["source_containers"]["fastgpt"]
+        old = compose_config(legacy / "docker-compose.yml")
+        target_compose = compose_config(target / "docker-compose.yml", target / ".env")
+        endpoints = model_endpoints(services, db_name(old["services"]["fastgpt"]["environment"]["MONGODB_URI"]))
+        report["model_network_routes"] = discover_model_routes(report["source_containers"], target_compose,
+                                                               endpoints, requested)
+        if network_overlay(report["model_network_routes"], target_compose)["services"]:
+            if (target / OVERLAY).exists() or (target / OVERLAY).is_symlink():
+                blockers.append(f"新版目录已有 {OVERLAY}，请核实上一次迁移状态或使用独立的初始化部署。")
+            try:
+                patched_run_script((target / "run.sh").read_text(encoding="utf-8"))
+            except PreflightError as exc:
+                blockers.append(str(exc))
     state = report["state_directory"] = {"path": str(work), "exists": work.is_dir()}
     if state["exists"]:
         info = work.stat()
@@ -629,7 +675,7 @@ def inspect_migration(legacy, target, *, work=DEFAULT_STATE_DIR, port=DEFAULT_PR
 class Migration:
     def __init__(self, legacy, target, work, port, account_map_file=None, *, preview_host=None,
                  ruoyi_jar=None, model_aliases=None, legacy_origins=None, retained_embeddings=None,
-                 convert_html_tables=False, text_model_aliases=None):
+                 convert_html_tables=False, text_model_aliases=None, model_networks=None):
         self.legacy = legacy
         self.target = target
         self.work = work
@@ -641,6 +687,7 @@ class Migration:
         self.ruoyi_jar = ruoyi_jar.resolve() if ruoyi_jar is not None else None
         self.model_aliases = model_aliases
         self.text_model_aliases = text_model_aliases
+        self.model_networks = sorted(set(model_networks)) if model_networks is not None else None
         self.legacy_origins = legacy_origins
         self.retained_embeddings = sorted(set(retained_embeddings)) if retained_embeddings else None
         self.convert_html_tables = convert_html_tables
@@ -707,6 +754,11 @@ class Migration:
         else:
             if self.state is not None:
                 path_checks(self.legacy, self.target, self.ruoyi_jar)
+                if self.model_networks is not None and self.model_networks != self.state.get("model_networks", []):
+                    if self.state["cutover_started"] or self.state["phase"] in ("accepted", "rolling_back", "rolled_back"):
+                        fail("候选已切换或进入回滚，不能再修改模型网络。")
+                    validate_requested_networks(self.model_networks)
+                    self.update(model_networks=self.model_networks)
                 if self.model_aliases is not None and self.model_aliases != self.state.get("model_aliases", {}):
                     if self.state["phase"] not in ("stopping", "frozen", "validation_pending") or self.state["cutover_started"]:
                         fail("本次候选已完成验证或已切换，模型映射不能再修改。")
@@ -734,13 +786,14 @@ class Migration:
         overrides = read_account_map(self.account_map_file)
         report = inspect_migration(self.legacy, self.target, work=self.work, port=self.port,
                                    host=self.preview_host, ruoyi_jar=self.ruoyi_jar,
-                                   account_overrides=overrides)
+                                   account_overrides=overrides, model_networks=self.model_networks)
         blockers = report["needs_review"]
         if blockers:
             show_preflight(report, for_migration=True)
             fail("预检有阻塞，旧服务未停机。请按上方提示处理后重试。")
         for warning in report["warnings"]:
             message(warning, "警告")
+        show_model_routes(report["model_network_routes"])
         old = report["source_containers"]
         units = report["source_units"]
         if any(details["UnitFileState"] not in ("enabled", "enabled-runtime", "disabled", "")
@@ -780,6 +833,8 @@ class Migration:
             "account_overrides": overrides, "account_auto_suffix": auto_suffix,
             "model_aliases": self.model_aliases or {},
             "text_model_aliases": self.text_model_aliases or {},
+            "model_networks": self.model_networks or [],
+            "model_network_routes": report["model_network_routes"],
             "retained_embeddings": self.retained_embeddings or [],
             "legacy_origins": self.legacy_origins or [],
             "convert_html_tables": self.convert_html_tables,
@@ -818,7 +873,12 @@ class Migration:
         project = self.state.get("target_project") or self.target_compose()["name"]
         args = source_compose_args(compose, project) + ["--env-file", str(self.target / ".env")]
         _, containers = deployment_state(docker_rows(), self.legacy, self.target, project)
-        if any(row["project"] != project or row["config"] != str(compose) for row in containers):
+        overlay = self.target / OVERLAY
+        configs = {str(compose)}
+        if overlay.is_file():
+            args += ["-f", str(overlay)]
+            configs.add(f"{compose},{overlay}")
+        if any(row["project"] != project or row["config"] not in configs for row in containers):
             fail("新版 Compose 项目与记录不一致，拒绝停止其他部署。")
         if any(row["state"] not in ("running", "created", "exited", "dead") for row in containers):
             fail("新版有暂停或重启中的容器，请先处理其状态。")
@@ -1020,7 +1080,55 @@ class Migration:
                 fail(f"systemd 托管的 {service} 需先恢复原镜像标签：docker tag {image} {reference}")
 
     def target_compose(self):
-        return compose_config(self.target / "docker-compose.yml", self.target / ".env")
+        overlay = self.target / OVERLAY
+        return compose_config(self.target / "docker-compose.yml", self.target / ".env",
+                              overlay if overlay.is_file() else None)
+
+    def prepare_model_overlay(self):
+        overlay = network_overlay(self.state.get("model_network_routes", []), self.target_compose())
+        if not overlay["services"]:
+            return None
+        target_overlay = self.target / OVERLAY
+        if target_overlay.exists() or target_overlay.is_symlink():
+            fail(f"新版目录已有 {OVERLAY}，无法安全写入模型网络配置。")
+        launch = self.target / "run.sh"
+        original = self.work / "target.run.sh.before"
+        script = launch.read_text(encoding="utf-8")
+        patched_run_script(script)
+        shutil.copy2(launch, original)
+        with original.open("rb") as handle:
+            os.fsync(handle.fileno())
+        path = self.work / OVERLAY
+        save_json(path, overlay)
+        effective = compose_config(self.target / "docker-compose.yml", self.target / ".env", path)
+        validate_stage_template(effective, self.target)
+        return path
+
+    def install_model_overlay(self, overlay):
+        target_overlay = self.target / OVERLAY
+        if target_overlay.exists() or target_overlay.is_symlink():
+            fail(f"新版目录在切换前出现了 {OVERLAY}，请核实后回滚。")
+        save_json(target_overlay, load_json(overlay))
+        launch = self.target / "run.sh"
+        script = patched_run_script(launch.read_text(encoding="utf-8"))
+        write_run_script(launch, script.encode("utf-8"), stat.S_IMODE(launch.stat().st_mode))
+
+    def restore_model_overlay(self):
+        backup = self.work / "target.run.sh.before"
+        if not backup.is_file():
+            return
+        launch = self.target / "run.sh"
+        original = backup.read_bytes()
+        overlay = self.target / OVERLAY
+        if overlay.is_symlink() or (overlay.exists() and (self.work / OVERLAY).read_bytes() != overlay.read_bytes()):
+            fail(f"新版 {OVERLAY} 已被修改，请先核实网络配置再续跑回滚。")
+        if launch.read_bytes() != original:
+            if launch.read_text(encoding="utf-8") != patched_run_script(original.decode("utf-8")):
+                fail("新版 run.sh 已被修改，请先核实启动脚本再续跑回滚。")
+            write_run_script(launch, original, stat.S_IMODE(backup.stat().st_mode))
+        if overlay.is_file():
+            overlay.unlink()
+            sync_dir(self.target)
 
     def migrate(self):
         initial_password = self.initialize() if self.state is None else None
@@ -1105,6 +1213,7 @@ class Migration:
         elif self.state["phase"] == "accounts_pending":
             stage.up("source-mysql")
         stage.start_validation_gateway()
+        stage.connect_model_networks(self)
         return stage
 
     def cutover(self, stage):
@@ -1119,6 +1228,7 @@ class Migration:
         mysql = compose_config(self.legacy / SOURCE_COMPOSE_FILES["mysql"])
         old["services"].update(mysql["services"])
         report, findings = stage.check_compatibility(old, self.state.get("legacy_origins", []))
+        overlay = self.prepare_model_overlay()
         section("隔离候选验收")
         message(f"http://{self.preview_host}:{self.port}", "验收地址")
         print(f"账号对照表：{stage.path / 'accounts.csv'}（权限 0600）。", flush=True)
@@ -1151,6 +1261,8 @@ class Migration:
         with timed_task(f"持久化候选数据 {stage.path.name}"):
             run(["sync", "-f", str(candidate)], "写入文件系统", timeout=3600)
         self.update(cutover_started=True, phase="cutting_over")
+        if overlay:
+            self.install_model_overlay(overlay)
         target_data.rename(self.target_seed_backup)
         sync_dir(self.target)
         sync_dir(self.work)
@@ -1172,6 +1284,19 @@ class Migration:
         response = json.loads(endpoint(port, route, host=host))
         if response.get("code") != 200 or not response["data"]["status"]["isValid"]:
             fail("正式 Glowlink 已启动，但授权尚未生效。请确认授权后重新运行 migrate 验收。")
+        from migration_compat import probe_endpoints
+        running = {row["service"]: row["container"] for row in self.target_containers() if row["state"] == "running"}
+        for caller in CALLERS:
+            endpoints = {(row["host"], row["port"]) for row in self.state.get("model_network_routes", [])
+                         if row.get("network") and row["caller"] == caller}
+            if endpoints and (caller not in running or "glowlink-app" not in running):
+                fail(f"正式容器 {caller} 或 glowlink-app 未运行，无法校验模型网络。")
+            for probe in probe_endpoints(running.__getitem__, caller, endpoints):
+                if probe["tcp"] != "reachable":
+                    fail(f"正式 {caller} 无法访问 {probe['host']}:{probe['port']}（{probe['error']}）。"
+                         "请核对模型服务和 Docker 网络后续跑验收。")
+            if endpoints:
+                message(f"正式 {caller} 已通过 {len(endpoints)} 个 Docker 模型地址的 DNS/TCP 检查。", "完成")
         confirm("验收", "请在正式地址复核运行和权限。验收后冷备继续保留，仍可执行回滚。",
                 default_continue=False)
         self.update(phase="accepted")
@@ -1204,6 +1329,7 @@ class Migration:
                 stage.quiet_shutdown()
         if self.state["cutover_started"]:
             self.stop_target()
+            self.restore_model_overlay()
             self.restore_target_seed()
             original_env = self.work / "target.env.before"
             if original_env.is_file():
@@ -1433,6 +1559,12 @@ def create_stage(migration, path, *, from_backup=True):
     validate_stage_template(new, target)
     services = new["services"]
     new["name"] = path.name
+    external = {key for key, config in new["networks"].items() if config.get("external")}
+    for service in services.values():
+        for key in external:
+            service.get("networks", {}).pop(key, None)
+    for key in external:
+        del new["networks"][key]
     for net in new["networks"].values():
         net["name"] = path.name + "_" + net["name"]
     for config in new.get("configs", {}).values():
@@ -1582,6 +1714,7 @@ class Stage:
         self.port = port
         self.host = host
         self.config = config
+        self.model_routes = []
         self.prefix = ["docker", "compose", "--env-file", "/dev/null", "-f", str(self.file),
                        "--project-directory", str(path), "-p", path.name]
 
@@ -1865,12 +1998,44 @@ print(JSON.stringify(totals));
         self.upgrade_416(baseline)
         migration.update(phase="validation_pending", candidate_checkpoint=candidate_checkpoint(self.path),
                          applied_model_aliases=None)
+        self.connect_model_networks(migration)
         self.finish(migration, initial_password)
 
     def start_validation_gateway(self):
         self.up("glowlink-gateway", "glowlink-aiproxy", dependencies=True)
         wait_http(self.port, LICENSE_STATUS_ROUTE, 600, host=self.host)
         self.check_activation("4.16.2")
+
+    def connect_model_networks(self, migration):
+        self.up("source-mongo", "source-aiproxy-pg")
+        self.wait_mongo("source-mongo", self.config["old_mongo"])
+        self.wait_pg("source-aiproxy-pg")
+        services = {legacy: {"container": self.cid(service), "state": "running"}
+                    for legacy, service in (("mongo", "source-mongo"), ("aiproxy_pg", "source-aiproxy-pg"))}
+        endpoints = model_endpoints(services, self.config["old_mongo"])
+        compose = migration.target_compose()
+        routes = discover_model_routes(migration.state["source"], compose, endpoints,
+                                       migration.state.get("model_networks", []),
+                                       migration.state.get("model_network_routes", []))
+        attachment_file = self.path / "model-network-attachments.json"
+        previous = load_json(attachment_file) if attachment_file.is_file() else {}
+        for caller in CALLERS:
+            needed = {row["network"] for row in routes if row["caller"] == caller and row.get("network")}
+            known = set(previous.get(caller, []))
+            if not (needed or known):
+                continue
+            cid = self.cid(caller)
+            raw = run(["docker", "inspect", "--format", "{{json .NetworkSettings.Networks}}", cid],
+                      f"核对候选 {caller} 的网络")
+            attached = set(json.loads(raw) or {})
+            for name in sorted((known - needed) & attached):
+                run(["docker", "network", "disconnect", name, cid], f"撤回候选 {caller} 的旧模型网络 {name}")
+            previous[caller] = sorted(needed)
+            save_json(attachment_file, previous)
+            for name in sorted(needed - attached):
+                run(["docker", "network", "connect", name, cid], f"连接候选 {caller} 到模型网络 {name}")
+        self.model_routes = routes
+        migration.update(model_network_routes=routes)
 
     def finish(self, migration, initial_password):
         baseline = load_json(self.path / "source-resources.json")
@@ -2587,12 +2752,16 @@ print(JSON.stringify({references:ids.size,images:images}));
                                      '-At -v ON_ERROR_STOP=1', stdin=CHANNEL_SQL)
             origins, old_names = legacy_addresses(old, self.host, extra_origins)
             details, targets = build_report(inventory, json.loads(raw_channels), origins, old_names)
+            for route in self.model_routes:
+                if route.get("network"):
+                    targets[route["caller"]].add((route["host"], route["port"]))
             report.update(details)
             save_json(path, report)
             probes = []
             for caller, endpoints in targets.items():
                 print(f"从候选 {caller} 探测 {len(endpoints)} 个地址。", flush=True)
-                probes.extend(probe_endpoints(self, caller, endpoints))
+                probes.extend(probe_endpoints(self.cid, caller, endpoints))
+            report["dockerModelRoutes"] = self.model_routes
             add_probe_findings(report, probes)
             image_samples(report, lambda route: endpoint(
                 self.port, route, timeout=8, host=self.host, sample_size=512))
@@ -2604,6 +2773,16 @@ print(JSON.stringify({references:ids.size,images:images}));
         report["status"] = "completed"
         save_json(path, report)
         show_compatibility(report, path)
+        show_model_routes(report["dockerModelRoutes"])
+        probed = {(row["caller"], row["host"], row["port"]): row for row in report["networkProbes"]}
+        for route in report["dockerModelRoutes"]:
+            if not route.get("network"):
+                continue
+            key = (route["caller"], route["host"], route["port"])
+            probe = probed.get(key)
+            if not probe or probe["tcp"] != "reachable":
+                fail(f"候选 {key[0]} 已接入模型网络，但 {key[1]}:{key[2]} 验证失败。"
+                     f"请核对模型网络、端口和模型进程，修复后用同一状态目录续跑。报告 {path}。")
         return path, len(report["findings"])
 
     def install_accounts(self, users, orgs, baseline, initial_password):

@@ -107,6 +107,7 @@ def show_preflight(report, *, for_migration=False):
               f"待处理训练 {resources['dataset_trainings']} 条", flush=True)
     if mapping["status"] == "skipped":
         message("已跳过数据库盘点。安排迁移前请再运行一次完整预检。", "警告")
+    show_model_routes(report.get("model_network_routes", []))
     section("预检结论", minor=True)
     for problem in report["needs_review"]:
         show_preflight_problem(problem)
@@ -119,6 +120,24 @@ def show_preflight(report, *, for_migration=False):
         message(f"有 {len(report['needs_review'])} 项阻塞。按上方提示修正后，{command}。", "错误")
     elif mapping["status"] != "skipped":
         message("预检通过。到维护窗口后按 README 第 3 步启动迁移。", "完成")
+
+
+def show_model_routes(routes):
+    if not routes:
+        return
+    section("Docker 模型网络", minor=True)
+    for row in routes:
+        address = f"{safe_text(row['host'])}:{row['port']}（{row['caller']}）"
+        if row.get("network"):
+            message(f"{address} 将使用 {safe_text(row['network'])}，保留原渠道地址。", "自动接入")
+        else:
+            networks = "、".join(safe_text(name) for name in row["candidates"])
+            action = {"ambiguous": "多个网络有同名服务，请加 --model-network 指定正确网络。",
+                      "alias_conflict": "同一网络中多个容器共用此名称，请给模型配置唯一别名。",
+                      "stops_with_legacy": "该模型容器会随旧平台停机，请先改为独立部署并保留网络别名。",
+                      "service_offline": "已找到模型容器，请先启动模型服务后续跑。",
+                      "unconfirmed": "旧调用方与模型不在同一网络，请确认后加 --model-network。"}[row["status"]]
+            message(f"{address} · {networks}。{action}", "待接入验证")
 
 
 SCOPE_LABELS = {
@@ -178,10 +197,11 @@ def show_upgrade_preview(route, preview, path):
 
 
 FINDING_LABELS = {
-    "workflow_dataset_owner_mismatch": "工作流引用了其他用户的知识库，请核对访问权限",
     "dns_failed": "DNS 解析失败", "tcp_failed": "TCP 连接失败",
     "model_reference_unresolved": "模型引用未解析", "model_inactive_or_wrong_type": "模型停用或类型不匹配",
     "no_enabled_channel_for_model": "模型缺少已启用渠道", "workflow_model_name_changed": "工作流模型名称已变更",
+    "workflow_dataset_owner_mismatch": "工作流引用了其他用户的知识库，请核对访问权限",
+    "docker_model_network_pending": "Docker 模型网络待接入验证",
     "legacy_address": "仍引用旧服务地址", "legacy_image_origin": "图片仍引用旧服务地址",
     "invalid_channel_endpoint": "渠道地址格式无效", "review_relative_image_parser": "请核对代码对相对图片路径的处理",
     "request_failed": "图片请求失败", "not_image": "响应内容不是图片",

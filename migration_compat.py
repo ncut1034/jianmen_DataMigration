@@ -247,18 +247,19 @@ def channel_models(value):
     return sorted({model.strip() for model in value if isinstance(model, str) and model.strip()})
 
 
-def probe_endpoints(stage, caller, targets):
+def probe_endpoints(container, caller, targets):
     if not targets:
         return []
     payload = json.dumps([{"host": host, "port": port} for host, port in sorted(targets)])
     timeout = 20 + 6 * ((len(targets) + 11) // 12)
     if caller == "glowlink-app":
-        result = stage.exec(caller, "node", "-e", PROBE, stdin=payload, timeout=timeout)
+        result = run(["docker", "exec", "-i", container(caller), "node", "-e", PROBE],
+                     f"从 {caller} 探测 DNS 和 TCP", stdin=payload, timeout=timeout)
     else:
-        app = stage.cid("glowlink-app")
+        app = container("glowlink-app")
         image = run(["docker", "inspect", "--format", "{{.Image}}", app], "识别候选 Node 镜像").strip()
         result = run(["docker", "run", "--rm", "-i", "--read-only", "--pull", "never",
-                      "--network", "container:" + stage.cid(caller), "--entrypoint", "node",
+                      "--network", "container:" + container(caller), "--entrypoint", "node",
                       image, "-e", PROBE], f"从候选 {caller} 探测 DNS 和 TCP",
                      stdin=payload, timeout=timeout)
     rows = json.loads(result)
@@ -357,13 +358,17 @@ def build_report(inventory, channels, old_origins, old_names):
 def add_probe_findings(report, probes):
     report["networkProbes"] = probes
     results = {(row["caller"], row["host"], row["port"]): row for row in probes}
+    pending = {(row["caller"], row["host"], row["port"]): row for row in report.get("dockerModelRoutes", [])
+               if not row.get("network")}
     for section in ("channels", "models", "links"):
         for row in report[section]:
             probe = results.get((row.get("caller"), row.get("host"), row.get("port")))
             if not probe or row.get("active") is False:
                 continue
             if probe["tcp"] != "reachable":
-                issue = "dns_failed" if probe["dns"] == "failed" else "tcp_failed"
+                key = (row["caller"], row["host"], row["port"])
+                issue = ("docker_model_network_pending" if key in pending and probe["dns"] == "failed" else
+                         "dns_failed" if probe["dns"] == "failed" else "tcp_failed")
                 report["findings"].append(dict(row, issue=issue, error=probe.get("error")))
 
 

@@ -108,10 +108,12 @@ def run(args, operation, *, cwd=None, stdin=None, timeout=90):
     return result.stdout
 
 
-def compose_config(path, env_file=None):
+def compose_config(path, env_file=None, override=None):
     args = ["docker", "compose", "--project-directory", str(path.parent), "-f", str(path)]
     if env_file:
         args += ["--env-file", str(env_file)]
+    if override:
+        args += ["-f", str(override)]
     return json.loads(run(args + ["config", "--format", "json"], f"解析 {path}", cwd=path.parent))
 
 
@@ -571,8 +573,12 @@ def validate_stage_template(compose, target):
     networks = compose.get("networks", {})
     if not {"data", "codesandbox"} <= networks.keys():
         raise PreflightError("新版 Compose 缺少候选所需的 data 或 codesandbox 网络。")
-    if any(net.get("external") for net in networks.values()):
-        raise PreflightError("新版 Compose 使用了外部网络，无法隔离候选。")
+    external = {key for key, value in networks.items() if value.get("external")}
+    if external & {"data", "codesandbox"} or any(
+        external.intersection(service.get("networks", {})) for name, service in services.items()
+        if name not in ("glowlink-app", "glowlink-aiproxy")
+    ):
+        raise PreflightError("新版外部模型网络只能供 glowlink-app 或 glowlink-aiproxy 使用。")
     if any(config.get("external") for config in compose.get("configs", {}).values()):
         raise PreflightError("新版 Compose 使用了外部配置，无法隔离候选。")
     if compose.get("volumes") or compose.get("secrets"):

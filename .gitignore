@@ -28,6 +28,9 @@ dataset-table-plan.jsonl
 dataset-table-plan.tmp
 target-activation.json
 target.env.before
+target.run.sh.before
+jianmen-model-networks.json
+model-network-attachments.json
 source-*-images.json
 *.log
 *.dump

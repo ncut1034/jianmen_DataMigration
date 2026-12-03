@@ -65,6 +65,7 @@ def main():
                         help="在候选中把旧知识库的简单 HTML 表格转换为 Markdown")
     parser.add_argument("--legacy-origin", type=legacy_origin, action="append",
                         help="额外识别的旧版 HTTP(S) 地址，可重复传入")
+    parser.add_argument("--model-network", action="append", help="候选与正式部署可接入的模型 Docker 网络，可重复指定")
     args = parser.parse_args()
     if args.legacy_origin and args.command != "migrate":
         parser.error("--legacy-origin 仅用于 migrate 的切换前体检")
@@ -80,6 +81,8 @@ def main():
         parser.error("--skip-data 仅用于 inspect")
     if args.command != "inspect" and args.json:
         parser.error("--json 仅用于 inspect")
+    if args.command == "rollback" and args.model_network:
+        parser.error("回滚会使用原记录，无需指定 --model-network")
     try:
         legacy, target = args.legacy.resolve(), args.target.resolve()
         model_aliases = read_model_map(args.model_map_file) if args.model_map_file else None
@@ -94,12 +97,13 @@ def main():
                       legacy_origins=args.legacy_origin,
                       retained_embeddings=args.retain_disabled_embedding,
                       text_model_aliases=text_aliases,
+                      model_networks=args.model_network,
                       convert_html_tables=args.convert_html_tables).execute(args.command)
             return 0
         report = inspect_migration(
             legacy, target, work=work, port=args.preview_port or DEFAULT_PREVIEW_PORT,
             host=args.preview_host or LOCALHOST, query_data=not args.skip_data, ruoyi_jar=args.ruoyi_jar,
-            account_overrides=read_account_map(args.account_map_file))
+            account_overrides=read_account_map(args.account_map_file), model_networks=args.model_network)
         if model_aliases is not None:
             report["embedding_model_aliases"] = model_aliases
         if args.json:
