@@ -2264,6 +2264,7 @@ print(JSON.stringify(rows));
             message(f"有 {len(report['review'])} 处旧节点配置需要验收时人工核对。", "警告")
             reasons = {"workflow_missing": "找不到对应工作流", "node_missing_or_ambiguous": "找不到唯一对应节点",
                        "node_structure_changed": "节点结构已改变", "input_structure_changed": "输入结构已改变",
+                       "input_mode_changed": "旧输入方式在新版需要人工核对",
                        "input_ambiguous": "输入名称重复",
                        "review_input_value": "该输入需现场确认"}
             for row in report["review"]:

@@ -23,6 +23,18 @@ const current = {modules:[
     node('visible', 'chatNode', {isResponseAnswerText:false}),
     node('other', 'code', {code:'candidate script'})
 ]};
+oldNodes[0].inputs.push({key:'userChatInput', renderTypeList:['reference','textarea'], selectedTypeIndex:1,
+    valueType:'string', value:'查找 {{test.data}}'});
+current.modules[0].inputs.push({key:'datasetSearchInput', renderTypeList:['reference','textarea'],
+    selectedType:'reference', valueType:'arrayString', value:[]});
+oldNodes.push(node('search-reference', 'datasetSearchNode', {}));
+oldNodes[4].inputs.push({key:'userChatInput', renderTypeList:['reference','textarea'], selectedTypeIndex:0,
+    valueType:'string', value:['start','userChatInput']});
+current.modules.push(node('search-reference', 'datasetSearchNode', {}));
+current.modules[4].inputs.push({...oldNodes[4].inputs[0]});
+oldNodes[3].inputs.push({key:'query', renderTypeList:['reference','textarea'], selectedTypeIndex:1,
+    valueType:'string', value:'manual'});
+current.modules[3].inputs.push({...oldNodes[3].inputs[1], selectedTypeIndex:0});
 
 const run = () => {
     let report;
@@ -38,9 +50,15 @@ const run = () => {
 };
 
 assert.equal(run().updated, 1);
+const {userChatInput, ...savedSearch} = values(oldNodes[0]);
 assert.deepEqual({...values(current.modules[0])}, {
-    ...values(oldNodes[0]), keywordExpansion:false, extractLightRAGKeywords:false
+    ...savedSearch, datasetSearchInput:userChatInput, keywordExpansion:false, extractLightRAGKeywords:false
 });
+assert.equal(current.modules[0].inputs.find(({key}) => key === 'datasetSearchInput').selectedType, 'textarea');
+const reference = current.modules[4].inputs.find(({key}) => key === 'datasetSearchInput');
+assert.equal(reference.selectedType, 'reference');
+assert.equal(JSON.stringify(reference.value), '[["start","userChatInput"]]');
+assert.equal(current.modules[3].inputs.find(({key}) => key === 'query').selectedType, 'textarea');
 assert.equal(values(current.modules[1]).isResponseAnswerText, false);
 assert.equal(values(current.modules[1]).maxToken, undefined);
 assert.equal(values(current.modules[1]).aiChatTopP, 0);

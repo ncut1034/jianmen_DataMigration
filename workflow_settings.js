@@ -14,6 +14,9 @@ const nodeIndices = nodes => nodes.reduce((result, node, index) => {
     return result;
 }, Object.create(null));
 const configured = item => item && owns(item, 'value');
+const selectedMode = input => input.selectedType || (Array.isArray(input.renderTypeList) &&
+    input.renderTypeList[input.selectedTypeIndex]);
+const referencePair = value => Array.isArray(value) && value.length === 2 && typeof value[0] === 'string';
 const stable = value => JSON.stringify(value, (_, entry) => {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
     const ordered = Object.create(null);
@@ -96,28 +99,62 @@ for (const source of rows) {
         const agent = old.flowNodeType === 'agent';
         const hasModel = search || chat || agent ||
             ['classifyQuestion', 'contentExtract', 'queryExtension'].includes(old.flowNodeType);
+        if (search && original.userChatInput && !original.datasetSearchInput) {
+            const legacy = original.userChatInput;
+            const modern = candidate.datasetSearchInput;
+            const value = legacy.value;
+            const mode = selectedMode(legacy) || (referencePair(value) ? 'reference' :
+                typeof value === 'string' ? 'textarea' : (modern && selectedMode(modern)) || 'reference');
+            const normalizedMode = mode === 'input' ? 'textarea' : mode;
+            if (!['reference','textarea','agentGenerated'].includes(normalizedMode) || opaque(value)) {
+                issue(old.nodeId, 'userChatInput', 'review_input_value');
+            } else {
+                const updated = Object.assign({}, modern || candidate.userChatInput || legacy, {
+                    key:'datasetSearchInput', valueType:'arrayString', selectedType:normalizedMode,
+                    renderTypeList: normalizedMode === 'agentGenerated' ? ['agentGenerated','reference','textarea'] :
+                        Array.from(new Set([...(modern && modern.renderTypeList || []).filter(type =>
+                            ['agentGenerated','reference','textarea'].includes(type)), 'reference','textarea']))
+                });
+                delete updated.selectedTypeIndex;
+                if (value === undefined) delete updated.value;
+                else updated.value = normalizedMode === 'reference' && referencePair(value) ? [value] : value;
+                if (candidate.userChatInput || !same(modern, updated)) {
+                    const position = inputs.indexOf(modern || candidate.userChatInput);
+                    if (position < 0) inputs.push(updated);
+                    else inputs[position] = updated;
+                    const obsolete = inputs.indexOf(candidate.userChatInput);
+                    if (obsolete >= 0) inputs.splice(obsolete, 1);
+                    delete candidate.userChatInput;
+                    candidate.datasetSearchInput = updated;
+                    report.fields++;
+                    nodeChanged = true;
+                }
+            }
+        }
         for (const key of Object.keys(original)) {
             const saved = original[key];
-            if (!configured(saved) || (hasModel && modelKeys.includes(key))) continue;
+            if ((search && key === 'userChatInput' && !original.datasetSearchInput) ||
+                (hasModel && modelKeys.includes(key))) continue;
             const next = candidate[key];
-            if (next && Array.isArray(next.renderTypeList) && next.renderTypeList.includes(saved.selectedType) &&
-                next.selectedType !== saved.selectedType) {
-                const input = Object.assign({}, next, {selectedType:saved.selectedType});
+            const mode = selectedMode(saved);
+            const upgradedToolDefault = saved.selectedType === undefined && saved.selectedTypeIndex === 0 &&
+                next && next.selectedType === 'agentGenerated';
+            if (mode && !upgradedToolDefault && next && Array.isArray(next.renderTypeList) &&
+                next.renderTypeList.includes(mode) && (next.selectedType !== mode || owns(next, 'selectedTypeIndex'))) {
+                const input = Object.assign({}, next, {selectedType:mode});
+                delete input.selectedTypeIndex;
                 inputs[inputs.indexOf(next)] = input;
                 candidate[key] = input;
                 report.fields++;
                 nodeChanged = true;
+            } else if (mode && next && !upgradedToolDefault && Array.isArray(next.renderTypeList) &&
+                !next.renderTypeList.includes(mode) && !(key === 'fileUrlList' && mode === 'input' &&
+                next.renderTypeList.includes('JSONEditor'))) {
+                issue(old.nodeId, key, 'input_mode_changed');
             }
-            if (next && same(saved.value, next.value)) continue;
+            if (!configured(saved) || (next && same(saved.value, next.value))) continue;
             if (agent && key === 'agent_datasetParams' && next && next.value &&
                 typeof next.value === 'object' && !Array.isArray(next.value) && !opaque(next.value)) continue;
-            if (search && key === 'userChatInput' && !next && candidate.datasetSearchInput) {
-                const value = saved.value;
-                const reference = Array.isArray(value) && value.length === 2 && typeof value[0] === 'string';
-                if (!opaque(value)) setValue('datasetSearchInput', reference || typeof value === 'string' ? [value] : value);
-                else issue(old.nodeId, key, 'review_input_value');
-                continue;
-            }
             if (key === 'toolSetData' && node.toolConfig && !next) continue;
             if (opaque(saved.value) || (next && opaque(next.value))) {
                 if (!configured(next)) issue(old.nodeId, key, 'review_input_value');
