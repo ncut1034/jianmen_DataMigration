@@ -629,7 +629,7 @@ def inspect_migration(legacy, target, *, work=DEFAULT_STATE_DIR, port=DEFAULT_PR
 class Migration:
     def __init__(self, legacy, target, work, port, account_map_file=None, *, preview_host=None,
                  ruoyi_jar=None, model_aliases=None, legacy_origins=None, retained_embeddings=None,
-                 convert_html_tables=False):
+                 convert_html_tables=False, text_model_aliases=None):
         self.legacy = legacy
         self.target = target
         self.work = work
@@ -640,6 +640,7 @@ class Migration:
         self.account_map_file = account_map_file
         self.ruoyi_jar = ruoyi_jar.resolve() if ruoyi_jar is not None else None
         self.model_aliases = model_aliases
+        self.text_model_aliases = text_model_aliases
         self.legacy_origins = legacy_origins
         self.retained_embeddings = sorted(set(retained_embeddings)) if retained_embeddings else None
         self.convert_html_tables = convert_html_tables
@@ -710,6 +711,10 @@ class Migration:
                     if self.state["phase"] not in ("stopping", "frozen", "validation_pending") or self.state["cutover_started"]:
                         fail("本次候选已完成验证或已切换，模型映射不能再修改。")
                     self.update(model_aliases=self.model_aliases)
+                if self.text_model_aliases is not None and self.text_model_aliases != self.state.get("text_model_aliases", {}):
+                    if self.state["cutover_started"] or self.state["phase"] in ("accepted", "rolled_back", "rolling_back"):
+                        fail("候选已切换或进入回滚，不能再修改文本理解模型映射。")
+                    self.update(text_model_aliases=self.text_model_aliases)
                 if self.retained_embeddings is not None and self.retained_embeddings != self.state.get(
                     "retained_embeddings", []
                 ):
@@ -774,6 +779,7 @@ class Migration:
             "target_seed": target_seed,
             "account_overrides": overrides, "account_auto_suffix": auto_suffix,
             "model_aliases": self.model_aliases or {},
+            "text_model_aliases": self.text_model_aliases or {},
             "retained_embeddings": self.retained_embeddings or [],
             "legacy_origins": self.legacy_origins or [],
             "convert_html_tables": self.convert_html_tables,
@@ -1103,6 +1109,7 @@ class Migration:
 
     def cutover(self, stage):
         workflow_findings = stage.preserve_workflow_settings()
+        stage.reconcile_dataset_models(self.state.get("text_model_aliases", {}))
         stage.restore_resource_owners()
         stage.remove_legacy_team_balance()
         if self.state.get("convert_html_tables"):
@@ -2269,6 +2276,72 @@ print(JSON.stringify(rows));
             if row.get("folderIssue"):
                 message(f"{safe_text(row['name'])} 的旧目录链无效，请核对候选中的导航位置。", "警告")
 
+    def reconcile_dataset_models(self, aliases):
+        section("核对知识库模型绑定")
+        original = self.mongo("source-mongo", self.config["old_mongo"], """
+print(JSON.stringify(db.datasets.find({type:{$ne:'folder'}}, {name:1,vectorModel:1,agentModel:1})
+    .map(row => ({id:row._id.valueOf(),name:row.name,vector:row.vectorModel || null,text:row.agentModel || null}))));
+""", operation="读取旧知识库模型配置")
+        inventory = self.mongo("glowlink-mongo", self.config["new_mongo"], """
+const models = db.ai_models.find({scope:'system'}, {model:1,type:1,isActive:1})
+    .map(row => ({id:row._id.valueOf(),name:row.model,type:row.type,active:row.isActive === true}));
+const datasets = db.datasets.find({type:{$ne:'folder'}}, {vectorModelId:1,agentModelId:1})
+    .map(row => ({id:row._id.valueOf(),vector:row.vectorModelId ? String(row.vectorModelId.valueOf()) : null,
+                 text:row.agentModelId ? String(row.agentModelId.valueOf()) : null}));
+print(JSON.stringify({models,datasets}));
+""", operation="读取候选平台模型及知识库绑定")
+        report = dataset_model_plan(original, inventory, aliases)
+        path = self.path / "dataset-models.json"
+        save_json(path, {"stage": "plan", **report})
+        for row in report["rows"]:
+            for key, label in (("vector", "索引模型"), ("text", "文本理解模型")):
+                binding = row[key]
+                if binding["status"] not in ("enabled", "unset"):
+                    reason = {"disabled": "模型已停用", "missing": "模型未登记或绑定缺失",
+                              "wrong_type": "模型类型不匹配", "ambiguous": "平台有重名模型"}[binding["status"]]
+                    message(f"{safe_text(row['name'])} · {label} {safe_text(binding['expected'] or '未指定')} · {reason}。", "警告")
+                elif key == "text" and binding["expected"] != binding["legacy"]:
+                    message(f"{safe_text(row['name'])} · {label} {safe_text(binding['legacy'])} → "
+                            f"{safe_text(binding['expected'])}。", "映射")
+        if report["invalidMappings"] or report["unusedAliases"]:
+            for name in report["unusedAliases"]:
+                message(f"没有知识库使用映射中的旧文本模型 {safe_text(name)}。", "警告")
+            fail(f"文本理解模型映射有误。请修正映射文件，使用同一状态目录续跑。报告 {path}。")
+        changes = [{"id": row["id"], "expected": row["text"]["id"], "current": row["text"]["currentId"],
+                    "legacy": row["text"]["legacy"]} for row in report["rows"] if row["text"]["legacy"]]
+        if changes:
+            script = r"""
+const session = db.getMongo().startSession();
+try {
+    session.startTransaction({writeConcern:{w:'majority'}});
+    const datasets = session.getDatabase(db.getName()).datasets;
+    for (const row of changes) {
+        const query = {_id:ObjectId(row.id)};
+        const before = datasets.findOne(query, {agentModelId:1});
+        if (!before || (before.agentModelId ? String(before.agentModelId.valueOf()) : null) !== row.current) {
+            throw Error('Candidate dataset model changed');
+        }
+        const update = {$set:{agentModel:row.legacy}};
+        if (row.expected) update.$set.agentModelId = row.expected;
+        else update.$unset = {agentModelId:''};
+        if (datasets.updateOne(query, update).matchedCount !== 1) throw Error('Dataset missing');
+    }
+    session.commitTransaction();
+    print(JSON.stringify(changes.length));
+} finally {
+    session.endSession();
+}
+"""
+            for start in range(0, len(changes), 100):
+                batch = changes[start:start + 100]
+                output = self.exec("glowlink-mongo", "sh", "-ec", MONGO_SCRIPT_CLI, "mongo",
+                                   self.config["new_mongo"], timeout=1800, operation="更新候选知识库文本模型绑定",
+                                   stdin="const changes=" + json.dumps(batch) + ";\n" + script)
+                if json.loads(output.strip().splitlines()[-1]) != len(batch):
+                    fail("未能核对全部候选知识库文本模型绑定。")
+        save_json(path, {"stage": "applied", **report})
+        message(f"知识库模型核对完成。报告 {path}。", "完成")
+
     def preserve_workflow_settings(self):
         section("核对工作流节点配置")
         self.up("source-mongo")
@@ -2660,6 +2733,45 @@ print(JSON.stringify(rows.length));
 """
         if self.mongo("glowlink-mongo", database, code, timeout=900) != len(ciphertexts):
             fail("未能校验新版数据密钥更新。")
+
+
+def dataset_model_plan(original, inventory, aliases):
+    by_id = {model["id"]: model for model in inventory["models"]}
+    by_name = defaultdict(list)
+    for model in inventory["models"]:
+        by_name[model["name"]].append(model)
+    datasets = {row["id"]: row for row in inventory["datasets"]}
+    rows = []
+    invalid = []
+    used = set()
+
+    def status(model, required_type):
+        if not model:
+            return "missing"
+        if model["type"] != required_type:
+            return "wrong_type"
+        return "enabled" if model["active"] else "disabled"
+
+    for source in original:
+        current = datasets.get(source["id"])
+        if current is None:
+            fail(f"候选缺少旧知识库 {source['id']}，无法核对模型绑定。")
+        previous_vector = by_id.get(current["vector"])
+        vector = {"legacy": source["vector"], "expected": previous_vector["name"] if previous_vector else source["vector"],
+                  "id": current["vector"], "status": status(previous_vector, "embedding")}
+        legacy = source["text"]
+        expected = aliases.get(legacy, legacy)
+        matches = by_name.get(expected, [])
+        model = matches[0] if len(matches) == 1 else None
+        result = "unset" if not legacy else "ambiguous" if len(matches) > 1 else status(model, "llm")
+        text = {"legacy": legacy, "expected": expected, "id": model["id"] if result in ("enabled", "disabled") else None,
+                "currentId": current["text"], "status": result}
+        if legacy in aliases:
+            used.add(legacy)
+            if result != "enabled":
+                invalid.append(legacy)
+        rows.append({"id": source["id"], "name": source["name"], "vector": vector, "text": text})
+    return {"rows": rows, "unusedAliases": sorted(aliases.keys() - used), "invalidMappings": sorted(set(invalid))}
 
 
 def vector_model_rows(expected, inventory, aliases, *, verify_binding, retained=()):

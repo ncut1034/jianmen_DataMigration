@@ -57,6 +57,8 @@ def main():
     parser.add_argument("--preview-port", type=int, help="隔离验收端口，首次运行默认 18080")
     parser.add_argument("--account-map-file", type=Path, help="按旧用户 ID 指定新账号的 JSON 文件")
     parser.add_argument("--model-map-file", type=Path, help="旧知识库嵌入模型名到新版模型名的 JSON 文件")
+    parser.add_argument("--dataset-text-model-map-file", type=Path,
+                        help="旧知识库文本理解模型名到新版平台语言模型名的 JSON 文件")
     parser.add_argument("--retain-disabled-embedding", action="append", metavar="模型名",
                         help="保留旧版已停用的同名嵌入模型，可重复指定")
     parser.add_argument("--convert-html-tables", action="store_true",
@@ -70,6 +72,8 @@ def main():
         parser.error("--retain-disabled-embedding 仅用于 migrate")
     if args.convert_html_tables and args.command != "migrate":
         parser.error("--convert-html-tables 仅用于 migrate")
+    if args.dataset_text_model_map_file and args.command != "migrate":
+        parser.error("--dataset-text-model-map-file 仅用于 migrate")
     if args.preview_port is not None and not 1024 <= args.preview_port <= 65535:
         parser.error("验收端口必须在 1024 至 65535 之间")
     if args.command != "inspect" and args.skip_data:
@@ -79,6 +83,8 @@ def main():
     try:
         legacy, target = args.legacy.resolve(), args.target.resolve()
         model_aliases = read_model_map(args.model_map_file) if args.model_map_file else None
+        text_aliases = (read_model_map(args.dataset_text_model_map_file)
+                        if args.dataset_text_model_map_file else None)
         work = args.state_dir.resolve()
         if args.command != "inspect":
             from migration_runtime import Migration
@@ -87,6 +93,7 @@ def main():
                       ruoyi_jar=args.ruoyi_jar, model_aliases=model_aliases,
                       legacy_origins=args.legacy_origin,
                       retained_embeddings=args.retain_disabled_embedding,
+                      text_model_aliases=text_aliases,
                       convert_html_tables=args.convert_html_tables).execute(args.command)
             return 0
         report = inspect_migration(
