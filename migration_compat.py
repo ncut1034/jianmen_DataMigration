@@ -20,7 +20,13 @@ const datasetNodes = new Set(['datasetSearchNode','agent']);
 const searchModels = ['rerankModel','datasetSearchExtensionModel','datasetDeepSearchModel'];
 const links = [];
 const imageCode = [];
+const accessIssues = [];
 const modelRefs = [];
+const rootOwner = db.team_members.findOne({role:'owner'}, {_id:1});
+const datasetOwners = Object.create(null);
+db.datasets.find({type:{$ne:'folder'}}, {name:1,tmbId:1}).forEach(row => {
+    datasetOwners[hex(row._id)] = {name:row.name, owner:hex(row.tmbId)};
+});
 let apps = 0;
 let published = 0;
 
@@ -68,6 +74,18 @@ function scanApp(app, nodes, chatConfig, version) {
             modelRef(location, inputs, 'model', 'llm');
         }
         if (datasetNodes.has(node.flowNodeType)) {
+            if (rootOwner && app.tmbId && hex(app.tmbId) !== hex(rootOwner._id)) {
+                const selected = inputs.datasets;
+                for (const item of Array.isArray(selected) ? selected : []) {
+                    if (!item || !item.datasetId) continue;
+                    const datasetId = hex(item.datasetId);
+                    const dataset = datasetOwners[datasetId];
+                    if (dataset && dataset.owner !== hex(app.tmbId)) {
+                        accessIssues.push({...location, field:'datasets', datasetId, dataset:dataset.name,
+                                           issue:'workflow_dataset_owner_mismatch'});
+                    }
+                }
+            }
             for (const key of searchModels) {
                 const type = key === 'rerankModel' ? 'rerank' : 'llm';
                 modelRef(location, inputs, key, type);
@@ -80,7 +98,7 @@ function scanApp(app, nodes, chatConfig, version) {
 }
 
 db.apps.find({deleteTime:null, type:{$nin:['folder','toolFolder','hidden']}},
-             {name:1,modules:1,chatConfig:1}).forEach(app => {
+             {name:1,tmbId:1,modules:1,chatConfig:1}).forEach(app => {
     apps++;
     scanApp(app, app.modules, app.chatConfig, 'current');
     const version = db.app_versions.find({appId:app._id,isPublish:true},{nodes:1,chatConfig:1})
@@ -118,7 +136,7 @@ db.dataset_datas.find({$or:[{q:imageText},{a:imageText}]},{datasetId:1,collectio
 const models = db.ai_models.find({scope:'system'},{model:1,type:1,isActive:1,requestUrl:1})
     .map(row => ({id:hex(row._id),name:row.model,type:row.type,active:row.isActive === true,
                   url:row.requestUrl || null}));
-print(JSON.stringify({apps,published,models,modelRefs,links,imageCode}));
+print(JSON.stringify({apps,published,models,modelRefs,links,imageCode,accessIssues}));
 """
 
 
@@ -251,7 +269,7 @@ def probe_endpoints(stage, caller, targets):
 
 def build_report(inventory, channels, old_origins, old_names):
     targets = defaultdict(set)
-    findings = list(inventory["imageCode"])
+    findings = list(inventory["imageCode"]) + inventory.get("accessIssues", [])
     links = []
     channel_rows = []
     model_rows = []

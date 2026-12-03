@@ -178,6 +178,7 @@ def show_upgrade_preview(route, preview, path):
 
 
 FINDING_LABELS = {
+    "workflow_dataset_owner_mismatch": "工作流引用了其他用户的知识库，请核对访问权限",
     "dns_failed": "DNS 解析失败", "tcp_failed": "TCP 连接失败",
     "model_reference_unresolved": "模型引用未解析", "model_inactive_or_wrong_type": "模型停用或类型不匹配",
     "no_enabled_channel_for_model": "模型缺少已启用渠道", "workflow_model_name_changed": "工作流模型名称已变更",

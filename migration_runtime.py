@@ -37,6 +37,7 @@ from migration_preflight import (
 )
 from migration_output import message, safe_text, section, show_compatibility, show_preflight, show_upgrade_preview
 from migration_tables import convert_html_tables
+from migration_ownership import ownership_plan
 
 
 EARLY_COMMUNITY = ("initv4132", "initv4141", "initv4143", "initv4144",
@@ -540,7 +541,7 @@ def read_account_map(path):
 
 def inspect_migration(legacy, target, *, work=DEFAULT_STATE_DIR, port=DEFAULT_PREVIEW_PORT,
                       host=LOCALHOST, query_data=True, ruoyi_jar=None, account_overrides=None):
-    for name in ("dataset_file_refs.js", "migrate_members.js", "workflow_settings.js"):
+    for name in ("dataset_file_refs.js", "migrate_members.js", "workflow_settings.js", "migrate_ownership.js"):
         bundled = Path(__file__).with_name(name)
         if not bundled.is_file() or not os.access(bundled, os.R_OK):
             fail(f"迁移脚本目录缺少文件或不可读：{bundled}。")
@@ -1102,6 +1103,7 @@ class Migration:
 
     def cutover(self, stage):
         workflow_findings = stage.preserve_workflow_settings()
+        stage.restore_resource_owners()
         stage.remove_legacy_team_balance()
         if self.state.get("convert_html_tables"):
             section("知识库表格转换")
@@ -2219,6 +2221,54 @@ print(JSON.stringify(result.modifiedCount));
         if removed:
             message("已移除候选团队的旧钱包余额字段。", "完成")
 
+    def restore_resource_owners(self):
+        section("恢复旧资源名称与所有者")
+        baseline = load_json(self.path / "source-resources.json")
+        team = baseline["teamId"]
+        root = baseline["memberId"]
+        resources = self.mongo("source-mongo", self.config["old_mongo"], """
+const rows = [];
+for (const collection of ['apps','datasets']) {
+    db.getCollection(collection).find({}, {name:1,type:1,parentId:1}).forEach(row => {
+        rows.push({collection,id:row._id.valueOf(),name:row.name,type:row.type,
+                   parent:row.parentId ? String(row.parentId.valueOf()) : null});
+    });
+}
+print(JSON.stringify(rows));
+""", operation="读取旧资源归属标记")
+        members = self.mongo("glowlink-mongo", self.config["new_mongo"],
+                             "const team=ObjectId(" + json.dumps(team) + ");\n" + """
+const rows = [];
+db.team_members.find({teamId:team}, {userId:1}).forEach(member => {
+    const user = db.users.findOne({_id:member.userId}, {'meta.jianmenLegacy.userId':1});
+    if (user && user.meta && user.meta.jianmenLegacy) {
+        rows.push([String(user.meta.jianmenLegacy.userId),member._id.valueOf()]);
+    }
+});
+print(JSON.stringify(rows));
+""", operation="比对迁入账号与旧若依用户 ID")
+        if len(dict(members)) != len(members):
+            fail("候选中存在重复的旧若依用户 ID，无法安全恢复资源归属。")
+        rows = ownership_plan(resources, dict(members), root)
+        path = self.path / "resource-ownership.json"
+        save_json(path, {"stage": "plan", "rows": rows})
+        script = Path(__file__).with_name("migrate_ownership.js").read_text(encoding="utf-8")
+        for start in range(0, len(rows), 100):
+            payload = {"teamId": team, "rows": rows[start:start + 100]}
+            output = self.exec("glowlink-mongo", "sh", "-ec", MONGO_SCRIPT_CLI, "mongo",
+                               self.config["new_mongo"], timeout=1800, operation="恢复资源及其访问权限",
+                               stdin="const plan=" + json.dumps(payload) + ";\n" + script, progress=True)
+            if json.loads(output.strip().splitlines()[-1]) != len(payload["rows"]):
+                fail("未能核对全部候选资源的归属。")
+        save_json(path, {"stage": "applied", "rows": rows})
+        matched = sum(row["reason"] == "matched" for row in rows)
+        message(f"核对 {len(rows)} 项资源，{matched} 项归还迁入用户，{len(rows) - matched} 项归 root。报告 {path}。", "完成")
+        for row in rows:
+            if row["reason"] == "user_not_imported":
+                message(f"{safe_text(row['name'])} 的旧用户 ID {row['legacyUserId']} 未匹配到迁入账号，归 root。", "警告")
+            if row.get("folderIssue"):
+                message(f"{safe_text(row['name'])} 的旧目录链无效，请核对候选中的导航位置。", "警告")
+
     def preserve_workflow_settings(self):
         section("核对工作流节点配置")
         self.up("source-mongo")
@@ -2504,7 +2554,7 @@ print(JSON.stringify({references:ids.size,images:images}));
         if receipt:
             print("账号事务已提交，继续校验账号和登录。", flush=True)
         else:
-            print(f"将导入 {len(users)} 个账号和 {len(orgs)} 个部门。旧资源由 root 管理，"
+            print(f"将导入 {len(users)} 个账号和 {len(orgs)} 个部门。旧资源按旧用户 ID 恢复归属，"
                   "有异常部门引用的账号放入“待分配”。", flush=True)
         digest = sha(sha(initial_password))
         payload = {
