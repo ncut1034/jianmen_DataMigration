@@ -570,7 +570,8 @@ def discover_model_routes(sources, target, endpoints, requested, previous=()):
 def inspect_migration(legacy, target, *, work=DEFAULT_STATE_DIR, port=DEFAULT_PREVIEW_PORT,
                       host=LOCALHOST, query_data=True, ruoyi_jar=None, account_overrides=None,
                       model_networks=None):
-    for name in ("dataset_file_refs.js", "migrate_members.js", "workflow_settings.js", "migrate_ownership.js"):
+    for name in ("dataset_file_refs.js", "migrate_members.js", "workflow_links.js", "workflow_settings.js",
+                 "migrate_ownership.js"):
         bundled = Path(__file__).with_name(name)
         if not bundled.is_file() or not os.access(bundled, os.R_OK):
             fail(f"迁移脚本目录缺少文件或不可读：{bundled}。")
@@ -2511,7 +2512,8 @@ try {
         section("核对工作流节点配置")
         self.up("source-mongo")
         self.wait_mongo("source-mongo", self.config["old_mongo"])
-        transform = Path(__file__).with_name("workflow_settings.js").read_text(encoding="utf-8")
+        transform = "\n".join(Path(__file__).with_name(name).read_text(encoding="utf-8")
+                              for name in ("workflow_links.js", "workflow_settings.js"))
         read_page = r"""
 const query = {[field]:{$type:'array'}};
 if (last) query._id = {$gt:ObjectId(last)};
@@ -2523,7 +2525,7 @@ const rows = db.getCollection(collection).find(query, projection).sort({_id:1}).
 }));
 print(JSON.stringify(rows));
 """
-        report = {"documents": 0, "nodes": 0, "fields": 0, "updated": 0, "review": []}
+        report = {"documents": 0, "nodes": 0, "fields": 0, "updated": 0, "linksRepaired": 0, "review": []}
         with timed_task("对照旧版与候选工作流", measure=lambda: f"已核对 {report['nodes']} 个节点"):
             for collection, field in (("apps", "modules"), ("app_versions", "nodes"),
                                       ("app_templates", "workflow.nodes"), ("app_templates", "workflow.modules")):
@@ -2540,7 +2542,7 @@ print(JSON.stringify(rows));
                                        operation=f"保留候选工作流设置 {collection}",
                                        stdin=context + "const rows=" + json.dumps(rows) + ";\n" + transform)
                     batch = json.loads(output.strip().splitlines()[-1])
-                    for key in ("documents", "nodes", "fields", "updated"):
+                    for key in ("documents", "nodes", "fields", "updated", "linksRepaired"):
                         report[key] += batch[key]
                     report["review"].extend(batch["review"])
                     last = rows[-1]["id"]
@@ -2548,6 +2550,8 @@ print(JSON.stringify(rows));
         save_json(path, report)
         message(f"核对了 {report['documents']} 条工作流记录、{report['nodes']} 个节点，"
                 f"补齐或恢复 {report['fields']} 个配置字段。原始报告 {path}。", "完成")
+        if report["linksRepaired"]:
+            message(f"已修复 {report['linksRepaired']} 处回复或交互提示中的 Markdown 链接语法。", "完成")
         if report["review"]:
             message(f"有 {len(report['review'])} 处旧节点配置需要验收时人工核对。", "警告")
             reasons = {"workflow_missing": "找不到对应工作流", "node_missing_or_ambiguous": "找不到唯一对应节点",

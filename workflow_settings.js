@@ -1,7 +1,7 @@
 // Runs inside the candidate MongoDB shell. The caller supplies one batch of
 // source documents from the isolated legacy copy, plus collection and path.
 const documents = db.getCollection(collection);
-const report = {documents: 0, nodes: 0, fields: 0, updated: 0, review: []};
+const report = {documents: 0, nodes: 0, fields: 0, updated: 0, linksRepaired: 0, review: []};
 const obsoleteNodes = ['userGuide', 'pluginConfig']; // migrated to chatConfig
 const modelKeys = ['model', 'modelId', 'rerankModel', 'rerankModelId', 'datasetSearchExtensionModel',
                    'datasetSearchExtensionModelId', 'datasetDeepSearchModel', 'datasetDeepSearchModelId'];
@@ -151,6 +151,19 @@ for (const source of rows) {
                 !next.renderTypeList.includes(mode) && !(key === 'fileUrlList' && mode === 'input' &&
                 next.renderTypeList.includes('JSONEditor'))) {
                 issue(old.nodeId, key, 'input_mode_changed');
+            }
+            const replyText = (old.flowNodeType === 'answerNode' && key === 'text') ||
+                (['userSelect', 'formInput'].includes(old.flowNodeType) && key === 'description');
+            if (replyText && typeof saved.value === 'string' && !opaque(saved.value) &&
+                (!next || [undefined, 'any', 'string'].includes(next.valueType))) {
+                const repaired = repairWorkflowMarkdownLinks(saved.value);
+                if (!next || !same(repaired.text, next.value)) {
+                    const candidateRepair = repairWorkflowMarkdownLinks(next && next.value);
+                    report.linksRepaired += repaired.repairs ||
+                        (candidateRepair.text === repaired.text ? candidateRepair.repairs : 0);
+                    setValue(key, repaired.text, saved);
+                }
+                continue;
             }
             if (!configured(saved) || (next && same(saved.value, next.value))) continue;
             if (agent && key === 'agent_datasetParams' && next && next.value &&
