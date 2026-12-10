@@ -17,8 +17,8 @@ BRIDGE_IMAGES = (
 BRIDGE_DEPENDENCIES = (
     "jianmen-sandbox:v4.14.8", "jianmen-plugin:v0.5.4", "aiproxy:v0.3.5",
 )
-ACCOUNT_MAPPING_REVIEW = "存在保留名、无效账号或无法自动解决的重名，请通过 --account-map-file 指定新账号。"
-ACCOUNT_SUFFIX_CONFIRMATION = "存在目标账号重名，迁移时将提示确认数字账号追加 _旧用户ID。"
+ACCOUNT_MAPPING_REVIEW = "存在保留名、无效账号或账号重名，请通过 --account-map-file 指定新账号。"
+ACCOUNT_USERNAME_PATTERN = r"([a-z][a-z0-9_.-]{0,99}|[0-9]{1,100})"
 SYSTEMD_UNITS = ("ry-mysql.service", "jianmen-admin.service")
 LOCALHOST = "127.0.0.1"
 LICENSE_STATUS_ROUTE = "/api/system/license/status"
@@ -265,7 +265,7 @@ def mysql_aggregate(container, database):
     # Use a read-only transaction and return counters only. Cast identifiers for
     # departmental checks on the server and never export passwords in preflight.
     # RuoYi SysUser.isAdmin identifies the built-in super administrator by ID 1.
-    sql = """
+    sql = f"""
 SET SESSION TRANSACTION READ ONLY;
 START TRANSACTION WITH CONSISTENT SNAPSHOT;
 SELECT JSON_OBJECT(
@@ -286,27 +286,16 @@ SELECT JSON_OBJECT('excluded_ruoyi_super_admin', COALESCE(SUM(
                      THEN 0 ELSE 1 END),0))
 FROM sys_user;
 WITH normalized AS (
-  SELECT user_id, TRIM(login_name) REGEXP '^[0-9]+$' AS numeric_login,
-         CASE WHEN TRIM(login_name) REGEXP '^[0-9]+$'
-              THEN CONCAT('u',TRIM(login_name)) ELSE LOWER(TRIM(login_name)) END AS target
+  SELECT LOWER(TRIM(login_name)) AS target
   FROM sys_user WHERE user_id<>1 AND del_flag='0' AND status IN ('0','1')
 ), grouped AS (
   SELECT target, COUNT(*) AS group_count FROM normalized GROUP BY target
-), with_suffix AS (
-  SELECT CASE WHEN n.numeric_login AND g.group_count>1 THEN CONCAT(n.target,'_',n.user_id)
-              ELSE n.target END AS candidate
-  FROM normalized n JOIN grouped g ON n.target <=> g.target
 )
 SELECT JSON_OBJECT(
     'conflicting_target_logins', COALESCE(SUM(group_count>1),0),
-    'unsupported_target_logins', COALESCE(SUM(target NOT REGEXP '^[a-z][a-z0-9_.-]{0,99}$'
+    'unsupported_target_logins', COALESCE(SUM(target NOT REGEXP '^{ACCOUNT_USERNAME_PATTERN}$'
                                              OR target='root' OR target IS NULL),0),
-    'unresolved_target_logins', (
-      SELECT COUNT(*) FROM (
-        SELECT candidate FROM with_suffix GROUP BY candidate
-        HAVING COUNT(*)>1 OR CHAR_LENGTH(candidate)>100
-      ) AS unresolved
-    )
+    'unresolved_target_logins', COALESCE(SUM(group_count>1 OR CHAR_LENGTH(target)>100),0)
 )
 FROM grouped;
 SELECT JSON_OBJECT(
@@ -668,7 +657,6 @@ def inspect(legacy, target, *, query_data=True, ruoyi_jar=None):
     backup_bytes = {str(path): disk_bytes(path) for path in (legacy / "data", legacy / "ry/data")}
     users = None
     resources = None
-    confirmations = []
     if query_data:
         if mysql_container.get("state") == "running":
             users = mysql_aggregate(mysql_container["container"], database)
@@ -678,8 +666,6 @@ def inspect(legacy, target, *, query_data=True, ruoyi_jar=None):
                 blockers.append("存在异常部门或账号状态，请在正式导入前处理。")
             if users["unsupported_target_logins"] or users["unresolved_target_logins"]:
                 blockers.append(ACCOUNT_MAPPING_REVIEW)
-            elif users["conflicting_target_logins"]:
-                confirmations.append(ACCOUNT_SUFFIX_CONFIRMATION)
             if target_initialized:
                 limit_error = user_limit_error(max_users,
                                                users["active_users"] + users["disabled_users"] + 1)
@@ -710,6 +696,6 @@ def inspect(legacy, target, *, query_data=True, ruoyi_jar=None):
                             "target": shutil.disk_usage(target).free},
         "image_ids": images,
         "ruoyi_counts": users, "fastgpt_counts": resources, "needs_review": blockers,
-        "operator_confirmations": confirmations, "warnings": warnings,
+        "operator_confirmations": [], "warnings": warnings,
     }
 

@@ -27,7 +27,7 @@ import urllib.parse
 import warnings
 
 from migration_preflight import (
-    ACCOUNT_MAPPING_REVIEW, ACCOUNT_SUFFIX_CONFIRMATION, BRIDGE_IMAGES, LICENSE_STATUS_ROUTE,
+    ACCOUNT_MAPPING_REVIEW, ACCOUNT_USERNAME_PATTERN, BRIDGE_IMAGES, LICENSE_STATUS_ROUTE,
     LOCALHOST, SOURCE_COMPOSE_FILES,
     SYSTEMD_UNITS,
     PreflightError, assert_local_docker, compose_config, db_name, deployment_state, docker_rows,
@@ -647,19 +647,14 @@ def inspect_migration(legacy, target, *, work=DEFAULT_STATE_DIR, port=DEFAULT_PR
         return report
     if ACCOUNT_MAPPING_REVIEW in blockers:
         blockers.remove(ACCOUNT_MAPPING_REVIEW)
-    confirmations = report["operator_confirmations"]
-    if ACCOUNT_SUFFIX_CONFIRMATION in confirmations:
-        confirmations.remove(ACCOUNT_SUFFIX_CONFIRMATION)
     overrides = account_overrides or {}
-    auto_suffix = bool(users["conflicting_target_logins"] and not overrides)
     mysql = report["source_containers"]["mysql"]["mysql"]["container"]
     database = compose_config(legacy / SOURCE_COMPOSE_FILES["mysql"])["services"]["mysql"]
     database = database.get("environment", {}).get("MYSQL_DATABASE") or "ry"
     try:
         text = run(["docker", "exec", "-i", mysql, "sh", "-ec", MYSQL_CLI, "mysql", database],
                    f"预演账号与部门映射（容器 {mysql}）", stdin=ACCOUNT_SQL)
-        accounts, orgs = build_account_plan([json.loads(line) for line in text.splitlines()], overrides,
-                                            auto_suffix=auto_suffix)
+        accounts, orgs = build_account_plan([json.loads(line) for line in text.splitlines()], overrides)
     except (PreflightError, ValueError) as exc:
         detail = str(exc) if isinstance(exc, PreflightError) else "旧版 MySQL 返回的账号数据格式无效。"
         mapping.update(status="failed", error=detail)
@@ -667,9 +662,7 @@ def inspect_migration(legacy, target, *, work=DEFAULT_STATE_DIR, port=DEFAULT_PR
     else:
         mapping.update(status="ok", users=len(accounts), departments=len(orgs),
                        unassigned=sum(user["org"] == "unassigned" for user in accounts),
-                       overrides=len(overrides), auto_suffix=auto_suffix)
-        if auto_suffix:
-            confirmations.append(ACCOUNT_SUFFIX_CONFIRMATION)
+                       overrides=len(overrides), auto_suffix=False)
     return report
 
 
@@ -810,10 +803,6 @@ class Migration:
             fail("无法识别旧版 Compose 项目。请先启动并完成只读预检。")
         target_seed = directory_identity(self.target / "data")
         bytes_to_copy = report["migration_disk"]["source_bytes"]
-        auto_suffix = report["account_mapping"]["auto_suffix"]
-        if auto_suffix:
-            confirm("后缀", "发现目标账号重名。保留原带字母账号，冲突数字账号均追加 _旧用户ID。"
-                    "如需自定义映射，选 2 暂停，再用 --account-map-file 指定映射。")
         preview = f"临时验收地址：http://{self.preview_host}:{self.port}。"
         if not IPv4Address(self.preview_host).is_loopback:
             preview += "请确认仅可信的运维局域网可访问。"
@@ -831,7 +820,7 @@ class Migration:
             "manual_ruoyi": manual_ruoyi, "preview_port": self.port,
             "preview_host": self.preview_host, "target_project": report["target_project"],
             "target_seed": target_seed,
-            "account_overrides": overrides, "account_auto_suffix": auto_suffix,
+            "account_overrides": overrides,
             "model_aliases": self.model_aliases or {},
             "text_model_aliases": self.text_model_aliases or {},
             "model_networks": self.model_networks or [],
@@ -2061,12 +2050,20 @@ print(JSON.stringify(totals));
         self.wait("源 MySQL 副本", lambda: self.exec(
             "source-mysql", "sh", "-ec", MYSQL_CLI, "mysql", self.config["mysql"],
             stdin="SELECT 1;").strip() == "1")
-        accounts, orgs = self.plan_accounts(migration.state["account_overrides"],
-                                           migration.state["account_auto_suffix"])
+        committed_usernames = self.committed_account_usernames()
+        saved_overrides = migration.state["account_overrides"]
+        overrides = (saved_overrides if migration.account_map_file is None
+                     else read_account_map(migration.account_map_file))
+        if committed_usernames is not None and overrides != saved_overrides:
+            fail("账号已提交，无法再修改映射。请使用原账号映射文件或省略 --account-map-file 后续跑。")
+        accounts, orgs = self.plan_accounts(overrides if committed_usernames is None else committed_usernames)
+        if overrides != saved_overrides:
+            migration.update(account_overrides=overrides)
         if accounts and initial_password is None:
             print("如账号已在上次提交，请输入上次使用的初始密码以验证登录。", flush=True)
             initial_password = read_initial_password()
-        self.install_accounts(accounts, orgs, baseline, initial_password or DEFAULT_INITIAL_PASSWORD)
+        self.install_accounts(accounts, orgs, baseline, initial_password or DEFAULT_INITIAL_PASSWORD,
+                              already_committed=committed_usernames is not None)
         migration.update(phase="candidate_ready")
 
     def ensure_root_ownership(self, baseline):
@@ -2689,11 +2686,27 @@ print(JSON.stringify({references:ids.size,images:images}));
             "missingLegacyDatasetImagesAtSource": original["references"] - len(original["images"]),
         }
 
-    def plan_accounts(self, overrides, auto_suffix):
+    def committed_account_usernames(self):
+        # Rebuild a committed plan using the recorded usernames, including those from older scripts.
+        attempt = json.dumps(self.path.name)
+        rows = self.mongo("glowlink-mongo", self.config["new_mongo"], f"""
+const receipt = db.jianmen_migration_receipts.findOne({{_id:{attempt}}}, {{_id:1}});
+print(JSON.stringify(receipt ? db.users.find({{'meta.jianmenLegacy.userId':{{$exists:true}}}},
+    {{username:1,'meta.jianmenLegacy.userId':1}}).map(user =>
+    [user.meta.jianmenLegacy.userId, user.username]) : null));
+""", operation="读取已提交的账号导入记录")
+        if rows is None:
+            return None
+        usernames = dict(rows)
+        if len(usernames) != len(rows):
+            fail("账号导入记录中有重复的旧若依用户 ID，无法续跑校验。")
+        return usernames
+
+    def plan_accounts(self, overrides):
         rows = self.exec("source-mysql", "sh", "-ec", MYSQL_CLI, "mysql", self.config["mysql"],
                          stdin=ACCOUNT_SQL)
         items = [json.loads(line) for line in rows.splitlines()]
-        users, departments = build_account_plan(items, overrides, auto_suffix=auto_suffix)
+        users, departments = build_account_plan(items, overrides)
         with (self.path / "accounts.csv").open("w", encoding="utf-8-sig", newline="") as out:
             writer = csv.writer(out)
             writer.writerow(["旧用户ID", "旧账号", "新账号", "旧部门ID",
@@ -2789,25 +2802,21 @@ print(JSON.stringify({references:ids.size,images:images}));
                      f"请核对模型网络、端口和模型进程，修复后用同一状态目录续跑。报告 {path}。")
         return path, len(report["findings"])
 
-    def install_accounts(self, users, orgs, baseline, initial_password):
+    def install_accounts(self, users, orgs, baseline, initial_password, *, already_committed):
         if not users and not orgs:
             return
         license_info = self.api(LICENSE_STATUS_ROUTE)
         if not license_info["status"]["isValid"]:
             fail("候选 Glowlink 授权无效，拒绝导入账号。")
-        attempt = json.dumps(self.path.name)
-        receipt = self.mongo("glowlink-mongo", self.config["new_mongo"],
-                             "print(JSON.stringify(db.jianmen_migration_receipts.findOne("
-                             f"{{_id:{attempt}}}, {{_id:1}})));")
         max_users = (license_info.get("license") or {}).get("maxUsers")
-        pending = 0 if receipt else len(users)
+        pending = 0 if already_committed else len(users)
         limit_error = user_limit_error(max_users, pending + license_info["usage"]["users"])
         if limit_error:
             fail(limit_error)
         root_login = self.login("root", self.config["new_root_password"])
         if str(root_login["user"]["team"]["teamId"]) != baseline["teamId"]:
             fail("新版 root 登录后的团队与源资源归属不一致。")
-        if receipt:
+        if already_committed:
             print("账号事务已提交，继续校验账号和登录。", flush=True)
         else:
             print(f"将导入 {len(users)} 个账号和 {len(orgs)} 个部门。旧资源按旧用户 ID 恢复归属，"
@@ -2831,7 +2840,7 @@ print(JSON.stringify({references:ids.size,images:images}));
         if "MIGRATION_MEMBERS_OK" not in output.splitlines():
             fail("账号和部门事务未返回完成标记。请检查候选 MongoDB。")
         sample = next((u for u in users if u["status"] == "active" and
-                       re.fullmatch(r"u[0-9]+", u["username"])), None)
+                       re.fullmatch(r"[0-9]+", u["username"])), None)
         if sample is None:
             sample = next((u for u in users if u["status"] == "active"), None)
         if sample:
@@ -3032,7 +3041,7 @@ def csv_cell(value):
     return "'" + value if value.lstrip().startswith(("=", "+", "-", "@")) else value
 
 
-def build_account_plan(rows, overrides=None, *, auto_suffix=False):
+def build_account_plan(rows, overrides=None):
     raw_departments = {row["id"]: row for row in rows if row["kind"] == "dept"}
     departments = {}
     siblings = set()
@@ -3063,28 +3072,14 @@ def build_account_plan(rows, overrides=None, *, auto_suffix=False):
     usernames = {}
     for row in user_rows:
         ident = row["id"]
-        normalized = (row["login"] or "").strip().lower()
-        numeric = bool(re.fullmatch(r"[0-9]+", normalized))
-        username = overrides.get(ident, "u" + normalized if numeric else normalized).strip().lower()
-        if not re.fullmatch(r"[a-z][a-z0-9_.-]{0,99}", username) or username == "root":
+        username = overrides.get(ident, row["login"] or "").strip().lower()
+        if not re.fullmatch(ACCOUNT_USERNAME_PATTERN, username) or username == "root":
             fail(f"旧用户 ID {ident} 的新账号不符合规则，请先处理。")
-        groups[username].append((ident, numeric and ident not in overrides))
+        groups[username].append(ident)
         usernames[ident] = username
-    allocated = set(groups)
-    for username, members in groups.items():
-        if len(members) == 1:
-            continue
-        if not auto_suffix or sum(not numeric for _, numeric in members) > 1:
-            fail("目标账号重名，请核对下列旧用户 ID：" +
-                 "、".join(ident for ident, _ in members))
-        for ident, numeric in members:
-            if not numeric:
-                continue
-            revised = username + "_" + ident
-            if revised in allocated or not re.fullmatch(r"[a-z][a-z0-9_.-]{0,99}", revised):
-                fail(f"旧用户 ID {ident} 的后缀账号仍冲突或超出长度，请指定新账号。")
-            allocated.add(revised)
-            usernames[ident] = revised
+    for members in groups.values():
+        if len(members) > 1:
+            fail("目标账号重名，请通过 --account-map-file 指定新账号。涉及旧用户 ID：" + "、".join(members))
 
     accounts = []
     unassigned = False
